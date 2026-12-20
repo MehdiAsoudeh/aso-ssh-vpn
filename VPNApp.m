@@ -74,18 +74,21 @@
 @end
 
 @interface AppDelegate : NSObject <NSApplicationDelegate, NSWindowDelegate>
-@property (strong) NSWindow *window, *configWindow;
-@property (strong) NSView *statusDot;
+@property (strong) NSWindow *window, *configWindow, *bypassWindow;
+@property (strong) NSView *statusDot, *bypassIconsView;
 @property (strong) NSTextField *statusLabel, *detailLabel, *ipLabel, *busyLabel, *footerLabel, *versionLabel, *configStatusLabel, *profilesHeader, *emptyListLabel;
-@property (strong) NSTextField *nameField, *hostField, *userField, *portField, *keyField;
+@property (copy) NSString *statusWord, *publicIP;
+@property (strong) NSTextField *bypassLabel, *bypassEmptyLabel, *bypassTitleLabel, *bypassHintLabel;
+@property (strong) NSTextField *nameField, *hostField, *userField, *portField, *keyField, *bypassSearchField;
 @property (strong) NSSecureTextField *passField;
-@property (strong) NSButton *actionButton, *addButton, *editButton, *deleteButton, *saveButton, *themeButton;
-@property (strong) FlippedView *profilesList;
-@property (strong) NSScrollView *profilesScroll, *configScrollView;
+@property (strong) NSButton *actionButton, *addButton, *editButton, *deleteButton, *saveButton, *themeButton, *bypassButton, *bypassDoneButton;
+@property (strong) FlippedView *profilesList, *bypassList;
+@property (strong) NSScrollView *profilesScroll, *configScrollView, *bypassScroll;
 @property (strong) NSTextField *configTitleLabel;
 @property (strong) NSTimer *pollTimer, *opTimeout;
 @property (strong) NSTask *activeTask;
 @property (strong) NSMutableArray<VPNProfile *> *profiles;
+@property (strong) NSMutableArray<NSDictionary *> *bypassApps, *installedApps;
 @property (copy) NSString *activeProfileId;
 @property (copy) NSString *editingProfileId;
 @property (strong) VPNSessionPolicy *session;
@@ -94,9 +97,10 @@
 
 @implementation AppDelegate
 
-static const CGFloat kMainW = 400, kMainH = 548, kCfgW = 400, kCfgH = 520, kCfgBottomH = 100, kFieldRowH = 62, kFieldH = 32;
-static const CGFloat kProfileRowH = 64; // card row; ~3 visible
-static const CGFloat kProfileGap = 8;   // space between config cards
+static const CGFloat kMainW = 400, kMainH = 551, kCfgW = 400, kCfgH = 520, kCfgBottomH = 100, kFieldRowH = 62, kFieldH = 32;
+static const CGFloat kBypassW = 400, kBypassH = 520, kBypassRowH = 44;
+static const CGFloat kProfileRowH = 53; // 20% taller than 44
+static const CGFloat kProfileGap = 16;  // space between config cards
 static NSString * const kThemeDarkKey = @"ASOVPNDarkTheme";
 static NSString * const kAuthGrantedKey = @"ASOVPNAuthGranted";
 
@@ -119,6 +123,8 @@ static NSString * const kAuthGrantedKey = @"ASOVPNAuthGranted";
 }
 - (NSURL *)configURL { return [[self supportDir] URLByAppendingPathComponent:@"vpn.conf"]; }
 - (NSURL *)profilesStoreURL { return [[self supportDir] URLByAppendingPathComponent:@"profiles.json"]; }
+- (NSURL *)bypassStoreURL { return [[self supportDir] URLByAppendingPathComponent:@"bypass-apps.json"]; }
+- (NSURL *)bypassListURL { return [[self supportDir] URLByAppendingPathComponent:@"bypass-apps.txt"]; }
 - (void)ensureSupportFiles {
     [[NSFileManager defaultManager] createDirectoryAtURL:[self supportDir] withIntermediateDirectories:YES attributes:nil error:nil];
 }
@@ -251,17 +257,24 @@ static NSString * const kAuthGrantedKey = @"ASOVPNAuthGranted";
     // SSH target line removed from main UI; selection is visible in the list.
 }
 
+- (void)copyPublicIP:(id)sender {
+    (void)sender;
+    NSString *ip = self.publicIP ?: @"";
+    if (ip.length == 0 || [ip isEqualToString:@"..."] || [ip isEqualToString:@"—"]) return;
+    NSPasteboard *pb = [NSPasteboard generalPasteboard];
+    [pb clearContents];
+    [pb setString:ip forType:NSPasteboardTypeString];
+    self.busyLabel.stringValue = @"IP copied";
+    self.busyLabel.textColor = NSColor.systemGreenColor;
+}
 - (void)layoutCenteredStatus {
-    NSString *text = self.statusLabel.stringValue ?: @"";
-    NSDictionary *attrs = @{NSFontAttributeName: self.statusLabel.font ?: [NSFont systemFontOfSize:16 weight:NSFontWeightSemibold]};
-    CGFloat textW = ceil([text sizeWithAttributes:attrs].width) + 2;
-    CGFloat dotW = 12, gap = 6;
-    CGFloat total = dotW + gap + textW;
-    CGFloat x = floor((kMainW - total) / 2.0);
+    NSString *state = self.statusWord.length ? self.statusWord : @"Checking…";
+    NSString *ip = self.publicIP.length ? self.publicIP : @"...";
+    self.statusLabel.stringValue = [NSString stringWithFormat:@"%@ - %@", state, ip];
+    self.statusLabel.alignment = NSTextAlignmentCenter;
     CGFloat y = self.statusLabel.frame.origin.y;
-    self.statusDot.frame = NSMakeRect(x, y + 4, dotW, dotW);
-    self.statusLabel.alignment = NSTextAlignmentLeft;
-    self.statusLabel.frame = NSMakeRect(x + dotW + gap, y, textW, 20);
+    self.statusLabel.frame = NSMakeRect(16, y, kMainW - 32, 22);
+    self.statusDot.hidden = YES;
 }
 
 - (NSInteger)profileIndexFromCard:(NSView *)card {
@@ -294,27 +307,33 @@ static NSString * const kAuthGrantedKey = @"ASOVPNAuthGranted";
         BOOL active = [p.profileId isEqualToString:self.activeProfileId];
         NSView *card = [[NSView alloc] initWithFrame:NSMakeRect(inset, y, cardW, kProfileRowH - 4)];
         card.wantsLayer = YES;
-        card.layer.cornerRadius = 10;
+        card.layer.cornerRadius = 8;
         card.layer.masksToBounds = YES;
         card.layer.backgroundColor = [self profileCardFillColor].CGColor;
         card.layer.borderWidth = active ? 2.0 : 1.5;
         card.layer.borderColor = (active ? NSColor.systemGreenColor : [self profileCardBorderColor]).CGColor;
         card.identifier = [NSString stringWithFormat:@"%ld", (long)i];
 
-        NSTextField *title = [self makeLabel:p.displayTitle size:15 weight:NSFontWeightSemibold color:[self primaryTextColor]];
-        title.lineBreakMode = NSLineBreakByTruncatingTail;
-        NSTextField *sub = [self makeLabel:p.subtitle size:12 weight:NSFontWeightRegular color:[self secondaryTextColor:0.55]];
-        sub.lineBreakMode = NSLineBreakByTruncatingTail;
-        NSTextField *check = [self makeLabel:active ? @"✓" : @"" size:16 weight:NSFontWeightBold color:NSColor.systemGreenColor];
+        NSTextField *line = [self makeLabel:@"" size:14 weight:NSFontWeightRegular color:[self primaryTextColor]];
+        line.lineBreakMode = NSLineBreakByTruncatingTail;
+        NSMutableAttributedString *text = [[NSMutableAttributedString alloc] init];
+        [text appendAttributedString:[[NSAttributedString alloc] initWithString:p.displayTitle attributes:@{
+            NSFontAttributeName: [NSFont systemFontOfSize:14 weight:NSFontWeightSemibold],
+            NSForegroundColorAttributeName: [self primaryTextColor]
+        }]];
+        [text appendAttributedString:[[NSAttributedString alloc] initWithString:[NSString stringWithFormat:@"   %@", p.subtitle] attributes:@{
+            NSFontAttributeName: [NSFont systemFontOfSize:14 weight:NSFontWeightRegular],
+            NSForegroundColorAttributeName: [self secondaryTextColor:0.55]
+        }]];
+        line.attributedStringValue = text;
+        NSTextField *check = [self makeLabel:active ? @"✓" : @"" size:14 weight:NSFontWeightBold color:NSColor.systemGreenColor];
         check.alignment = NSTextAlignmentCenter;
         CGFloat cardH = NSHeight(card.bounds);
-        CGFloat checkW = 22, checkPad = 8;
-        check.frame = NSMakeRect(cardW - checkW - checkPad, (cardH - 22) / 2.0, checkW, 22);
-        CGFloat textW = MAX(40, cardW - checkW - checkPad - 18);
-        title.frame = NSMakeRect(12, cardH / 2.0 + 2, textW, 20);
-        sub.frame = NSMakeRect(12, cardH / 2.0 - 18, textW, 16);
-        [card addSubview:title];
-        [card addSubview:sub];
+        CGFloat checkW = 20, checkPad = 8;
+        check.frame = NSMakeRect(cardW - checkW - checkPad, (cardH - 18) / 2.0, checkW, 18);
+        CGFloat textW = MAX(40, cardW - checkW - checkPad - 20);
+        line.frame = NSMakeRect(12, (cardH - 20) / 2.0, textW, 20);
+        [card addSubview:line];
         [card addSubview:check];
 
         NSClickGestureRecognizer *click = [[NSClickGestureRecognizer alloc] initWithTarget:self action:@selector(profileCardClicked:)];
@@ -347,8 +366,9 @@ static NSString * const kAuthGrantedKey = @"ASOVPNAuthGranted";
 }
 
 - (NSTextField *)makeLabel:(NSString *)text size:(CGFloat)size weight:(NSFontWeight)weight color:(NSColor *)color {
+    (void)size;
     NSTextField *l = [NSTextField labelWithString:text];
-    l.font = [NSFont systemFontOfSize:size weight:weight]; l.textColor = color; l.bezeled = NO; l.editable = NO;
+    l.font = [NSFont systemFontOfSize:14 weight:weight]; l.textColor = color; l.bezeled = NO; l.editable = NO;
     return l;
 }
 - (NSColor *)bgColor {
@@ -389,8 +409,9 @@ static NSString * const kAuthGrantedKey = @"ASOVPNAuthGranted";
 - (void)styleActionButton:(NSButton *)btn color:(NSColor *)color {
     btn.bordered = NO; btn.wantsLayer = YES; btn.layer.backgroundColor = color.CGColor;
     btn.layer.cornerRadius = 10; btn.layer.masksToBounds = YES;
+    CGFloat fontSize = (btn == self.actionButton) ? 16 : 14;
     btn.attributedTitle = [[NSAttributedString alloc] initWithString:btn.title attributes:@{
-        NSForegroundColorAttributeName: NSColor.whiteColor, NSFontAttributeName: [NSFont systemFontOfSize:16 weight:NSFontWeightSemibold]}];
+        NSForegroundColorAttributeName: NSColor.whiteColor, NSFontAttributeName: [NSFont systemFontOfSize:fontSize weight:NSFontWeightSemibold]}];
 }
 - (void)loadThemePreference {
     NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
@@ -419,15 +440,24 @@ static NSString * const kAuthGrantedKey = @"ASOVPNAuthGranted";
     NSAppearance *app = [NSAppearance appearanceNamed:self.darkTheme ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua];
     self.window.appearance = app;
     self.configWindow.appearance = app;
+    self.bypassWindow.appearance = app;
     self.window.backgroundColor = [self bgColor];
     self.configWindow.backgroundColor = [self bgColor];
+    self.bypassWindow.backgroundColor = [self bgColor];
+    self.bypassLabel.textColor = [self secondaryTextColor:0.7];
+    self.bypassEmptyLabel.textColor = [self secondaryTextColor:0.45];
+    self.bypassTitleLabel.textColor = [self primaryTextColor];
+    self.bypassHintLabel.textColor = [self secondaryTextColor:0.55];
+    self.bypassScroll.backgroundColor = [self profileListBgColor];
+    self.bypassList.wantsLayer = YES;
+    self.bypassList.layer.backgroundColor = [self profileListBgColor].CGColor;
     self.themeButton.title = self.darkTheme ? @"☀︎" : @"☾";
     self.statusLabel.textColor = self.isOn ? NSColor.systemGreenColor : [self secondaryTextColor:0.85];
-    self.ipLabel.textColor = [self secondaryTextColor:0.85];
+    if (self.ipLabel) self.ipLabel.textColor = [self secondaryTextColor:0.85];
     self.profilesHeader.textColor = [self secondaryTextColor:0.7];
     self.emptyListLabel.textColor = [self secondaryTextColor:0.45];
     self.footerLabel.textColor = [self secondaryTextColor:0.32];
-    self.versionLabel.textColor = [self secondaryTextColor:0.28];
+    if (self.versionLabel) self.versionLabel.textColor = [self secondaryTextColor:0.28];
     if (self.busyLabel.stringValue.length == 0)
         self.busyLabel.textColor = [self secondaryTextColor:0.45];
     self.profilesScroll.backgroundColor = [self profileListBgColor];
@@ -437,12 +467,15 @@ static NSString * const kAuthGrantedKey = @"ASOVPNAuthGranted";
     self.configTitleLabel.textColor = [self primaryTextColor];
     [self recolorConfigFormLabels];
     [self reloadProfilesUI];
+    [self reloadBypassIcons];
+    [self reloadBypassPicker];
     [self layoutCenteredStatus];
     [self applyUIOn:self.isOn detail:nil];
 }
 
 - (void)refreshPublicIP {
-    self.ipLabel.stringValue = @"Your IP: ...";
+    self.publicIP = @"...";
+    [self layoutCenteredStatus];
     NSURL *url = [NSURL URLWithString:@"https://api.ipify.org"];
     NSURLSessionDataTask *task = [[NSURLSession sharedSession] dataTaskWithURL:url completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
         NSString *ip = @"—";
@@ -454,7 +487,8 @@ static NSString * const kAuthGrantedKey = @"ASOVPNAuthGranted";
             }
         }
         dispatch_async(dispatch_get_main_queue(), ^{
-            self.ipLabel.stringValue = [NSString stringWithFormat:@"Your IP: %@", ip];
+            self.publicIP = ip;
+            [self layoutCenteredStatus];
         });
     }];
     [task resume];
@@ -465,9 +499,11 @@ static NSString * const kAuthGrantedKey = @"ASOVPNAuthGranted";
     self.session = [[VPNSessionPolicy alloc] initWithMaxReconnectAttempts:3];
     [self loadThemePreference];
     [self loadProfilesStore];
-    [self buildMainWindow]; [self buildConfigWindow];
+    [self loadBypassApps];
+    [self buildMainWindow]; [self buildConfigWindow]; [self buildBypassWindow];
     [self applyTheme];
     [self reloadProfilesUI];
+    [self reloadBypassIcons];
     [self refreshPublicIP];
     [self refreshAuthAndStatus];
     self.pollTimer = [NSTimer scheduledTimerWithTimeInterval:2.0 target:self selector:@selector(refreshStatus) userInfo:nil repeats:YES];
@@ -487,24 +523,24 @@ static NSString * const kAuthGrantedKey = @"ASOVPNAuthGranted";
     // Bottom stack first so list can sit above Add with a fixed 3-row height.
     CGFloat vGap = 16;
     // Connect sits above email/version footer (extra gap under the main button).
-    CGFloat connectY = 88;
-    CGFloat addRowY = connectY + 44 + vGap;
+    CGFloat connectY = 67;
+    CGFloat bypassY = connectY + 44 + 20;
+    CGFloat addRowY = bypassY + 40 + 24;
     CGFloat listH = 3 * kProfileRowH + 2 * kProfileGap;
     CGFloat listBottom = addRowY + 26 + 12;
     CGFloat listTop = listBottom + listH;
 
     // Your IP → Configs gap is 3× the previous ~12px gap → 36px
     CGFloat ipConfigsGap = 36;
-    CGFloat headerH = 16;
+    CGFloat headerH = 18;
     CGFloat headerY = listTop + 6;
-    CGFloat ipY = headerY + headerH + ipConfigsGap;
-    CGFloat statusY = ipY + 44; // gap between status and IP
+    CGFloat statusY = headerY + headerH + ipConfigsGap;
     // Extra top inset so Connected/Disconnected sits clear of the titlebar.
 
     self.themeButton = [[NSButton alloc] initWithFrame:NSMakeRect(kMainW - side - 32, kMainH - 40, 32, 28)];
     self.themeButton.title = @"☀︎";
     self.themeButton.bezelStyle = NSBezelStyleRounded;
-    self.themeButton.font = [NSFont systemFontOfSize:16 weight:NSFontWeightMedium];
+    self.themeButton.font = [NSFont systemFontOfSize:14 weight:NSFontWeightMedium];
     self.themeButton.target = self;
     self.themeButton.action = @selector(themeTapped);
     self.themeButton.toolTip = @"Toggle light / dark theme";
@@ -514,16 +550,22 @@ static NSString * const kAuthGrantedKey = @"ASOVPNAuthGranted";
     self.statusDot.wantsLayer = YES; self.statusDot.layer.cornerRadius = 6;
     self.statusDot.layer.backgroundColor = NSColor.systemOrangeColor.CGColor; [c addSubview:self.statusDot];
 
-    self.statusLabel = [self makeLabel:@"Checking…" size:16 weight:NSFontWeightSemibold color:[self primaryTextColor]];
-    self.statusLabel.frame = NSMakeRect(0, statusY, kMainW, 20);
+    self.statusWord = @"Checking…";
+    self.publicIP = @"...";
+    self.statusLabel = [self makeLabel:@"Checking… - ..." size:14 weight:NSFontWeightSemibold color:[self primaryTextColor]];
+    self.statusLabel.font = [NSFont systemFontOfSize:16 weight:NSFontWeightSemibold];
+    self.statusLabel.alignment = NSTextAlignmentCenter;
+    self.statusLabel.selectable = YES;
+    self.statusLabel.editable = NO;
+    self.statusLabel.drawsBackground = NO;
+    self.statusLabel.toolTip = @"Click to copy IP";
+    self.statusLabel.frame = NSMakeRect(side, statusY, kMainW - side*2, 22);
+    NSClickGestureRecognizer *copyIP = [[NSClickGestureRecognizer alloc] initWithTarget:self action:@selector(copyPublicIP:)];
+    [self.statusLabel addGestureRecognizer:copyIP];
     [c addSubview:self.statusLabel];
 
     self.detailLabel = [self makeLabel:@"" size:12 weight:NSFontWeightRegular color:[self secondaryTextColor:0.5]];
     self.detailLabel.hidden = YES;
-
-    self.ipLabel = [self makeLabel:@"Your IP: ..." size:14 weight:NSFontWeightMedium color:[self secondaryTextColor:0.85]];
-    self.ipLabel.alignment = NSTextAlignmentCenter;
-    self.ipLabel.frame = NSMakeRect(side, ipY, kMainW - side*2, 18); [c addSubview:self.ipLabel];
     [self layoutCenteredStatus];
 
     self.profilesHeader = [self makeLabel:@"Configs" size:12 weight:NSFontWeightSemibold color:[self secondaryTextColor:0.7]];
@@ -565,43 +607,323 @@ static NSString * const kAuthGrantedKey = @"ASOVPNAuthGranted";
     CGFloat btnGap = 10;
     CGFloat btnW = (kMainW - side*2 - 2 * btnGap) / 3.0;
     self.addButton = [[NSButton alloc] initWithFrame:NSMakeRect(side, addRowY, btnW, 26)];
-    self.addButton.title = @"Add"; self.addButton.bezelStyle = NSBezelStyleRounded;
+    self.addButton.title = @"Add"; self.addButton.bezelStyle = NSBezelStyleRounded; self.addButton.font = [NSFont systemFontOfSize:14];
     self.addButton.target = self; self.addButton.action = @selector(addConfigTapped);
     [c addSubview:self.addButton];
 
     self.editButton = [[NSButton alloc] initWithFrame:NSMakeRect(side + btnW + btnGap, addRowY, btnW, 26)];
-    self.editButton.title = @"Edit"; self.editButton.bezelStyle = NSBezelStyleRounded;
+    self.editButton.title = @"Edit"; self.editButton.bezelStyle = NSBezelStyleRounded; self.editButton.font = [NSFont systemFontOfSize:14];
     self.editButton.target = self; self.editButton.action = @selector(editConfigTapped);
     [c addSubview:self.editButton];
 
     self.deleteButton = [[NSButton alloc] initWithFrame:NSMakeRect(side + 2 * (btnW + btnGap), addRowY, btnW, 26)];
-    self.deleteButton.title = @"Delete"; self.deleteButton.bezelStyle = NSBezelStyleRounded;
+    self.deleteButton.title = @"Delete"; self.deleteButton.bezelStyle = NSBezelStyleRounded; self.deleteButton.font = [NSFont systemFontOfSize:14];
     self.deleteButton.target = self; self.deleteButton.action = @selector(deleteConfigTapped);
     [c addSubview:self.deleteButton];
+
+    self.bypassLabel = [self makeLabel:@"Normal net" size:12 weight:NSFontWeightSemibold color:[self secondaryTextColor:0.7]];
+    self.bypassLabel.frame = NSMakeRect(side, bypassY + 20, 90, 18);
+    [c addSubview:self.bypassLabel];
+
+    self.bypassIconsView = [[NSView alloc] initWithFrame:NSMakeRect(side, bypassY, kMainW - side*2 - 78, 36)];
+    [c addSubview:self.bypassIconsView];
+
+    self.bypassEmptyLabel = [self makeLabel:@"None selected" size:12 weight:NSFontWeightRegular color:[self secondaryTextColor:0.45]];
+    self.bypassEmptyLabel.frame = NSMakeRect(side + 96, bypassY + 8, 180, 18);
+    [c addSubview:self.bypassEmptyLabel];
+
+    self.bypassButton = [[NSButton alloc] initWithFrame:NSMakeRect(kMainW - side - 70, bypassY + 4, 70, 28)];
+    self.bypassButton.title = @"Apps";
+    self.bypassButton.bezelStyle = NSBezelStyleRounded;
+    self.bypassButton.font = [NSFont systemFontOfSize:14];
+    self.bypassButton.target = self;
+    self.bypassButton.action = @selector(bypassTapped);
+    self.bypassButton.toolTip = @"Choose apps that should use normal internet";
+    [c addSubview:self.bypassButton];
 
     self.actionButton = [[NSButton alloc] initWithFrame:NSMakeRect(side, connectY, kMainW - side*2, 44)];
     self.actionButton.title = @"Connect"; self.actionButton.target = self; self.actionButton.action = @selector(toggleTapped);
     [self styleActionButton:self.actionButton color:NSColor.systemGreenColor]; [c addSubview:self.actionButton];
 
-    self.footerLabel = [self makeLabel:@"asoodeh.dev@gmail.com" size:13 weight:NSFontWeightRegular color:[self secondaryTextColor:0.32]];
-    self.footerLabel.alignment = NSTextAlignmentCenter;
-    self.footerLabel.frame = NSMakeRect(side, 48, kMainW - side*2, 16); [c addSubview:self.footerLabel];
-
     NSString *ver = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"—";
-    self.versionLabel = [self makeLabel:[NSString stringWithFormat:@"v%@", ver] size:13 weight:NSFontWeightRegular color:[self secondaryTextColor:0.28]];
-    self.versionLabel.alignment = NSTextAlignmentCenter;
-    self.versionLabel.frame = NSMakeRect(side, 22, kMainW - side*2, 16); [c addSubview:self.versionLabel];
+    self.footerLabel = [self makeLabel:[NSString stringWithFormat:@"asoodeh.dev@gmail.com   v%@", ver] size:14 weight:NSFontWeightRegular color:[self secondaryTextColor:0.32]];
+    self.footerLabel.alignment = NSTextAlignmentCenter;
+    self.footerLabel.frame = NSMakeRect(side, 28, kMainW - side*2, 18); [c addSubview:self.footerLabel];
 
-    self.busyLabel = [self makeLabel:@"" size:11 weight:NSFontWeightRegular color:[self secondaryTextColor:0.45]];
+    self.busyLabel = [self makeLabel:@"" size:12 weight:NSFontWeightRegular color:[self secondaryTextColor:0.45]];
+    self.busyLabel.font = [NSFont systemFontOfSize:12 weight:NSFontWeightRegular];
     self.busyLabel.alignment = NSTextAlignmentCenter;
-    self.busyLabel.frame = NSMakeRect(side, 6, kMainW - side*2, 14); [c addSubview:self.busyLabel];
+    self.busyLabel.frame = NSMakeRect(side, 6, kMainW - side*2, 16); [c addSubview:self.busyLabel];
 }
 
 - (NSTextField *)addLabeledField:(NSString *)label inView:(FlippedView *)parent y:(CGFloat)y width:(CGFloat)w x:(CGFloat)x secure:(BOOL)secure {
     NSTextField *cap = [self makeLabel:label size:12 weight:NSFontWeightMedium color:[self secondaryTextColor:0.75]];
-    cap.frame = NSMakeRect(x,y,w,16); [parent addSubview:cap];
+    cap.frame = NSMakeRect(x,y,w,18); [parent addSubview:cap];
     NSTextField *field = secure ? [[NSSecureTextField alloc] initWithFrame:NSMakeRect(x,y+20,w,kFieldH)] : [[NSTextField alloc] initWithFrame:NSMakeRect(x,y+20,w,kFieldH)];
     [self styleInputField:field]; [parent addSubview:field]; return field;
+}
+
+- (NSDictionary *)appInfoAtURL:(NSURL *)url {
+    if (!url.path.length) return nil;
+    NSString *path = url.path;
+    if (![path.pathExtension.lowercaseString isEqualToString:@"app"]) return nil;
+    if ([path containsString:@"/ASO VPN.app"]) return nil;
+    NSBundle *bundle = [NSBundle bundleWithURL:url];
+    NSString *bid = bundle.bundleIdentifier ?: @"";
+    NSString *name = [bundle objectForInfoDictionaryKey:@"CFBundleDisplayName"];
+    if (!name.length) name = [bundle objectForInfoDictionaryKey:@"CFBundleName"];
+    if (!name.length) name = url.URLByDeletingPathExtension.lastPathComponent;
+    if (!name.length) return nil;
+    return @{@"id": bid.length ? bid : path, @"name": name, @"path": path};
+}
+
+- (void)addAppsFromDirectory:(NSString *)dir into:(NSMutableDictionary *)byId {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    BOOL isDir = NO;
+    if (![fm fileExistsAtPath:dir isDirectory:&isDir] || !isDir) return;
+    NSArray<NSString *> *items = [fm contentsOfDirectoryAtPath:dir error:nil];
+    for (NSString *item in items) {
+        if (![item.pathExtension.lowercaseString isEqualToString:@"app"]) continue;
+        NSString *path = [dir stringByAppendingPathComponent:item];
+        NSDictionary *info = [self appInfoAtURL:[NSURL fileURLWithPath:path]];
+        if (!info) continue;
+        NSString *key = info[@"id"];
+        if (!byId[key]) byId[key] = info;
+    }
+}
+
+- (NSArray<NSDictionary *> *)discoverInstalledApps {
+    NSMutableDictionary *byId = [NSMutableDictionary dictionary];
+    NSString *homeApps = [NSHomeDirectory() stringByAppendingPathComponent:@"Applications"];
+    for (NSString *dir in @[@"/Applications", homeApps, @"/System/Applications",
+                            @"/Applications/Utilities", @"/System/Applications/Utilities",
+                            @"/System/Cryptexes/App/System/Applications"]) {
+        [self addAppsFromDirectory:dir into:byId];
+    }
+    for (NSRunningApplication *app in [NSWorkspace sharedWorkspace].runningApplications) {
+        if (app.activationPolicy != NSApplicationActivationPolicyRegular) continue;
+        NSDictionary *info = [self appInfoAtURL:app.bundleURL];
+        if (!info) continue;
+        NSString *key = info[@"id"];
+        if (!byId[key]) byId[key] = info;
+    }
+    return [byId.allValues sortedArrayUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        return [a[@"name"] localizedCaseInsensitiveCompare:b[@"name"]];
+    }];
+}
+
+- (BOOL)bypassContainsPath:(NSString *)path {
+    for (NSDictionary *app in self.bypassApps) {
+        if ([app[@"path"] isEqualToString:path]) return YES;
+    }
+    return NO;
+}
+
+- (void)loadBypassApps {
+    self.bypassApps = [NSMutableArray array];
+    [self ensureSupportFiles];
+    NSData *data = [NSData dataWithContentsOfURL:[self bypassStoreURL]];
+    if (data.length) {
+        id root = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        if ([root isKindOfClass:[NSArray class]]) {
+            for (NSDictionary *d in (NSArray *)root) {
+                if (![d isKindOfClass:[NSDictionary class]]) continue;
+                NSString *path = [d[@"path"] isKindOfClass:[NSString class]] ? d[@"path"] : @"";
+                if (!path.length) continue;
+                NSString *name = [d[@"name"] isKindOfClass:[NSString class]] ? d[@"name"] : path.lastPathComponent.stringByDeletingPathExtension;
+                NSString *bid = [d[@"id"] isKindOfClass:[NSString class]] ? d[@"id"] : path;
+                [self.bypassApps addObject:@{@"id": bid, @"name": name, @"path": path}];
+            }
+        }
+    }
+    [self writeBypassListFile];
+}
+
+- (BOOL)saveBypassApps {
+    [self ensureSupportFiles];
+    NSData *data = [NSJSONSerialization dataWithJSONObject:self.bypassApps ?: @[] options:NSJSONWritingPrettyPrinted error:nil];
+    if (!data || ![data writeToURL:[self bypassStoreURL] atomically:YES]) return NO;
+    return [self writeBypassListFile];
+}
+
+- (BOOL)writeBypassListFile {
+    NSMutableString *body = [NSMutableString string];
+    for (NSDictionary *app in self.bypassApps) {
+        NSString *path = app[@"path"];
+        if (path.length) [body appendFormat:@"%@\n", path];
+    }
+    return [body writeToURL:[self bypassListURL] atomically:YES encoding:NSUTF8StringEncoding error:nil];
+}
+
+- (void)syncBypassRouting {
+    BOOL has = self.bypassApps.count > 0;
+    BOOL on = self.isOn;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        if (has && on) [self runScriptEx:@[@"bypass-start"]];
+        else [self runScriptEx:@[@"bypass-stop"]];
+    });
+}
+
+- (void)reloadBypassIcons {
+    for (NSView *v in [self.bypassIconsView.subviews copy]) [v removeFromSuperview];
+    BOOL empty = self.bypassApps.count == 0;
+    self.bypassEmptyLabel.hidden = !empty;
+    if (empty) return;
+    CGFloat x = 96, size = 28, gap = 6;
+    NSInteger maxIcons = 7;
+    NSInteger shown = MIN((NSInteger)self.bypassApps.count, maxIcons);
+    for (NSInteger i = 0; i < shown; i++) {
+        NSDictionary *app = self.bypassApps[i];
+        NSImage *icon = [[NSWorkspace sharedWorkspace] iconForFile:app[@"path"]];
+        NSImageView *iv = [[NSImageView alloc] initWithFrame:NSMakeRect(x, 4, size, size)];
+        iv.image = icon;
+        iv.imageScaling = NSImageScaleProportionallyUpOrDown;
+        iv.toolTip = app[@"name"];
+        [self.bypassIconsView addSubview:iv];
+        x += size + gap;
+    }
+    if ((NSInteger)self.bypassApps.count > maxIcons) {
+        NSTextField *more = [self makeLabel:[NSString stringWithFormat:@"+%ld", (long)(self.bypassApps.count - maxIcons)]
+                                       size:12 weight:NSFontWeightSemibold color:[self secondaryTextColor:0.7]];
+        more.frame = NSMakeRect(x, 8, 36, 18);
+        [self.bypassIconsView addSubview:more];
+    }
+}
+
+- (void)toggleBypassApp:(NSButton *)sender {
+    NSInteger idx = sender.tag;
+    NSArray *visible = [self visibleInstalledApps];
+    if (idx < 0 || idx >= (NSInteger)visible.count) return;
+    NSDictionary *app = visible[idx];
+    NSString *path = app[@"path"];
+    if ([self bypassContainsPath:path]) {
+        NSIndexSet *remove = [self.bypassApps indexesOfObjectsPassingTest:^BOOL(NSDictionary *obj, NSUInteger i, BOOL *stop) {
+            return [obj[@"path"] isEqualToString:path];
+        }];
+        [self.bypassApps removeObjectsAtIndexes:remove];
+    } else {
+        [self.bypassApps addObject:app];
+    }
+    [self saveBypassApps];
+    [self reloadBypassIcons];
+    [self reloadBypassPicker];
+    [self syncBypassRouting];
+}
+
+- (NSArray<NSDictionary *> *)visibleInstalledApps {
+    NSString *q = [self.bypassSearchField.stringValue stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (!q.length) return self.installedApps ?: @[];
+    NSMutableArray *out = [NSMutableArray array];
+    for (NSDictionary *app in self.installedApps) {
+        if ([app[@"name"] localizedCaseInsensitiveContainsString:q]) [out addObject:app];
+    }
+    return out;
+}
+
+- (void)reloadBypassPicker {
+    if (!self.bypassList) return;
+    CGFloat listW = NSWidth(self.bypassScroll.bounds);
+    if (listW < 80) listW = kBypassW - 32;
+    CGFloat y = 8;
+    for (NSView *v in [self.bypassList.subviews copy]) [v removeFromSuperview];
+    NSArray *visible = [self visibleInstalledApps];
+    for (NSInteger i = 0; i < (NSInteger)visible.count; i++) {
+        NSDictionary *app = visible[i];
+        NSView *row = [[NSView alloc] initWithFrame:NSMakeRect(8, y, listW - 16, kBypassRowH - 4)];
+        NSImageView *icon = [[NSImageView alloc] initWithFrame:NSMakeRect(8, 6, 28, 28)];
+        icon.image = [[NSWorkspace sharedWorkspace] iconForFile:app[@"path"]];
+        icon.imageScaling = NSImageScaleProportionallyUpOrDown;
+        NSTextField *name = [self makeLabel:app[@"name"] size:13 weight:NSFontWeightMedium color:[self primaryTextColor]];
+        name.lineBreakMode = NSLineBreakByTruncatingTail;
+        name.frame = NSMakeRect(44, 9, listW - 120, 20);
+        NSButton *check = [[NSButton alloc] initWithFrame:NSMakeRect(listW - 52, 8, 28, 24)];
+        check.buttonType = NSButtonTypeSwitch;
+        check.title = @"";
+        check.state = [self bypassContainsPath:app[@"path"]] ? NSControlStateValueOn : NSControlStateValueOff;
+        check.tag = i;
+        check.target = self;
+        check.action = @selector(toggleBypassApp:);
+        [row addSubview:icon];
+        [row addSubview:name];
+        [row addSubview:check];
+        [self.bypassList addSubview:row];
+        y += kBypassRowH;
+    }
+    CGFloat contentH = MAX(NSHeight(self.bypassScroll.bounds), y + 8);
+    self.bypassList.frame = NSMakeRect(0, 0, listW, contentH);
+}
+
+- (void)bypassSearchChanged:(NSNotification *)n {
+    (void)n;
+    [self reloadBypassPicker];
+}
+
+- (void)bypassTapped {
+    if (self.isBusy) return;
+    self.installedApps = [[self discoverInstalledApps] mutableCopy];
+    self.bypassSearchField.stringValue = @"";
+    [self reloadBypassPicker];
+    if (!self.bypassWindow.isVisible) {
+        NSRect mf = self.window.frame, bf = self.bypassWindow.frame;
+        bf.origin.x = NSMidX(mf) - bf.size.width / 2;
+        bf.origin.y = NSMidY(mf) - bf.size.height / 2;
+        [self.bypassWindow setFrame:bf display:NO];
+    }
+    [self.bypassWindow makeKeyAndOrderFront:nil];
+    [NSApp activateIgnoringOtherApps:YES];
+}
+
+- (void)bypassDoneTapped {
+    [self.bypassWindow orderOut:nil];
+    [self.window makeKeyAndOrderFront:nil];
+}
+
+- (void)buildBypassWindow {
+    self.bypassWindow = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, kBypassW, kBypassH)
+        styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable backing:NSBackingStoreBuffered defer:NO];
+    self.bypassWindow.title = @"Normal Internet Apps";
+    self.bypassWindow.releasedWhenClosed = NO;
+    self.bypassWindow.titlebarAppearsTransparent = YES;
+    self.bypassWindow.backgroundColor = [self bgColor];
+    self.bypassWindow.delegate = self;
+    NSView *c = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, kBypassW, kBypassH)];
+    self.bypassWindow.contentView = c;
+
+    self.bypassTitleLabel = [self makeLabel:@"Normal internet apps" size:18 weight:NSFontWeightBold color:[self primaryTextColor]];
+    self.bypassTitleLabel.frame = NSMakeRect(24, kBypassH - 44, kBypassW - 48, 26);
+    [c addSubview:self.bypassTitleLabel];
+
+    self.bypassHintLabel = [self makeLabel:@"Checked apps reopen on normal internet." size:12 weight:NSFontWeightRegular color:[self secondaryTextColor:0.55]];
+    self.bypassHintLabel.frame = NSMakeRect(24, kBypassH - 68, kBypassW - 48, 18);
+    [c addSubview:self.bypassHintLabel];
+
+    self.bypassSearchField = [[NSTextField alloc] initWithFrame:NSMakeRect(16, kBypassH - 104, kBypassW - 32, 28)];
+    self.bypassSearchField.placeholderString = @"Search apps";
+    [self styleInputField:self.bypassSearchField];
+    [c addSubview:self.bypassSearchField];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(bypassSearchChanged:) name:NSControlTextDidChangeNotification object:self.bypassSearchField];
+
+    self.bypassScroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(16, 68, kBypassW - 32, kBypassH - 184)];
+    self.bypassScroll.hasVerticalScroller = YES;
+    self.bypassScroll.autohidesScrollers = YES;
+    self.bypassScroll.borderType = NSNoBorder;
+    self.bypassScroll.wantsLayer = YES;
+    self.bypassScroll.layer.cornerRadius = 10;
+    self.bypassScroll.layer.masksToBounds = YES;
+    self.bypassScroll.backgroundColor = [self profileListBgColor];
+    self.bypassScroll.drawsBackground = YES;
+    self.bypassList = [[FlippedView alloc] initWithFrame:NSMakeRect(0, 0, kBypassW - 32, kBypassH - 184)];
+    self.bypassList.wantsLayer = YES;
+    self.bypassList.layer.backgroundColor = [self profileListBgColor].CGColor;
+    self.bypassScroll.documentView = self.bypassList;
+    [c addSubview:self.bypassScroll];
+
+    self.bypassDoneButton = [[NSButton alloc] initWithFrame:NSMakeRect(24, 16, kBypassW - 48, 40)];
+    self.bypassDoneButton.title = @"Done";
+    self.bypassDoneButton.target = self;
+    self.bypassDoneButton.action = @selector(bypassDoneTapped);
+    [self styleActionButton:self.bypassDoneButton color:[NSColor colorWithCalibratedRed:0.20 green:0.45 blue:0.95 alpha:1]];
+    [c addSubview:self.bypassDoneButton];
 }
 
 - (void)buildConfigWindow {
@@ -625,7 +947,7 @@ static NSString * const kAuthGrantedKey = @"ASOVPNAuthGranted";
     self.keyField = [self addLabeledField:@"SSH Key path (optional)" inView:form y:y width:full x:pad secure:NO]; y += kFieldRowH+12;
     form.frame = NSMakeRect(0,0,kCfgW-32,y); self.configScrollView.documentView = form; [c addSubview:self.configScrollView];
     self.configStatusLabel = [self makeLabel:@"" size:11 weight:NSFontWeightRegular color:NSColor.systemGreenColor];
-    self.configStatusLabel.alignment = NSTextAlignmentCenter; self.configStatusLabel.frame = NSMakeRect(24,56,kCfgW-48,16); [c addSubview:self.configStatusLabel];
+    self.configStatusLabel.alignment = NSTextAlignmentCenter; self.configStatusLabel.frame = NSMakeRect(24,56,kCfgW-48,18); [c addSubview:self.configStatusLabel];
     self.saveButton = [[NSButton alloc] initWithFrame:NSMakeRect(24,16,kCfgW-48,44)]; self.saveButton.title = @"Save Config";
     self.saveButton.target = self; self.saveButton.action = @selector(saveConfig);
     [self styleActionButton:self.saveButton color:[NSColor colorWithCalibratedRed:0.20 green:0.45 blue:0.95 alpha:1]]; [c addSubview:self.saveButton];
@@ -1013,6 +1335,7 @@ static NSString * const kAuthGrantedKey = @"ASOVPNAuthGranted";
     self.activeTask = nil;
     self.actionButton.enabled = YES;
     self.saveButton.enabled = YES;
+    self.bypassButton.enabled = YES;
     [self updateProfileButtons];
     [self applyUIOn:self.isOn detail:nil];
 }
@@ -1020,6 +1343,7 @@ static NSString * const kAuthGrantedKey = @"ASOVPNAuthGranted";
 - (void)setBusy:(BOOL)busy message:(NSString *)message {
     self.isBusy = busy;
     self.saveButton.enabled = !busy;
+    self.bypassButton.enabled = !busy;
     self.profilesList.hidden = NO;
     [self updateProfileButtons];
     self.busyLabel.stringValue = message ?: @"";
@@ -1040,11 +1364,11 @@ static NSString * const kAuthGrantedKey = @"ASOVPNAuthGranted";
     self.isOn = on;
     if (on) {
         self.statusDot.layer.backgroundColor = NSColor.systemGreenColor.CGColor;
-        self.statusLabel.stringValue = @"Connected"; self.statusLabel.textColor = NSColor.systemGreenColor;
+        self.statusWord = @"Connected"; self.statusLabel.textColor = NSColor.systemGreenColor;
         if (!self.isBusy) { self.actionButton.title = @"Disconnect"; [self styleActionButton:self.actionButton color:NSColor.systemRedColor]; }
     } else {
         self.statusDot.layer.backgroundColor = NSColor.systemRedColor.CGColor;
-        self.statusLabel.stringValue = @"Disconnected"; self.statusLabel.textColor = [self secondaryTextColor:0.85];
+        self.statusWord = @"Disconnected"; self.statusLabel.textColor = [self secondaryTextColor:0.85];
         if (!self.isBusy) { self.actionButton.title = @"Connect"; [self styleActionButton:self.actionButton color:NSColor.systemGreenColor]; }
     }
     [self layoutCenteredStatus];
@@ -1066,6 +1390,8 @@ static NSString * const kAuthGrantedKey = @"ASOVPNAuthGranted";
             // Do NOT arm auto-reconnect from leftover tunnels — only UI state.
             [self applyUIOn:on detail:[self parseTarget:out]];
             [self reloadProfilesUI];
+            [self reloadBypassIcons];
+            if (on) [self syncBypassRouting];
         });
     });
 }
@@ -1089,6 +1415,7 @@ static NSString * const kAuthGrantedKey = @"ASOVPNAuthGranted";
                 [self.session connectSucceeded];
             }
             [self applyUIOn:on detail:detail];
+            if (on && self.bypassApps.count > 0) [self syncBypassRouting];
             if (shouldRetry) [self scheduleAutoReconnect];
         });
     });
@@ -1116,6 +1443,7 @@ static NSString * const kAuthGrantedKey = @"ASOVPNAuthGranted";
             [self applyUIOn:on detail:detail];
             [self refreshPublicIP];
             [self reloadProfilesUI];
+            [self syncBypassRouting];
             if (needAuth) {
                 self.hasAuth = NO;
                 [self persistAuthGranted:NO];
@@ -1192,7 +1520,10 @@ static NSString * const kAuthGrantedKey = @"ASOVPNAuthGranted";
     return @{@"output": combined, @"code": @(task.terminationStatus)};
 }
 
-- (BOOL)windowShouldClose:(NSWindow *)sender { if (sender == self.configWindow) { [sender orderOut:nil]; return NO; } return YES; }
+- (BOOL)windowShouldClose:(NSWindow *)sender {
+    if (sender == self.configWindow || sender == self.bypassWindow) { [sender orderOut:nil]; return NO; }
+    return YES;
+}
 @end
 
 int main(int argc, const char *argv[]) {

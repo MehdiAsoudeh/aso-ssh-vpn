@@ -25,6 +25,12 @@ RUNTIME_TMP="/tmp"
 PID_FILE="${RUNTIME_TMP}/aso-ssh-vpn.pid"
 HELPER_DIR="${RUNTIME_TMP}/aso-ssh-vpn-helpers"
 STATE_MARKER="${RUNTIME_TMP}/aso-ssh-vpn.mode"
+BYPASS_WATCH_PID="${RUNTIME_TMP}/aso-ssh-vpn-bypass.watch"
+BYPASS_SNAPSHOT="${RUNTIME_TMP}/aso-ssh-vpn-bypass.orig"
+BYPASS_PORTS_FILE="${RUNTIME_TMP}/aso-ssh-vpn-bypass.ports"
+BYPASS_ANCHOR_FILE="${RUNTIME_TMP}/aso-ssh-vpn-bypass.anchor"
+BYPASS_RELAUNCH_FILE="${RUNTIME_TMP}/aso-ssh-vpn-bypass.relaunch"
+SCRIPT_PATH="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 PFCTL_BIN="$(command -v pfctl 2>/dev/null || true)"
 [[ -x "$PFCTL_BIN" ]] || PFCTL_BIN="/sbin/pfctl"
 KILL_BIN="$(command -v kill 2>/dev/null || true)"
@@ -252,11 +258,90 @@ write_launch_script_for_user() {
 #!/bin/bash
 set -euo pipefail
 SESSION="${session}"
+KILLER="${home}/.aso-vpn/aso-pfkill"
+if [[ "\${1:-}" == "--aso-kill-states" ]]; then
+  shift
+  [[ -x "\$KILLER" ]] || exit 0
+  exec "\$KILLER" "\$@"
+fi
+if [[ "\${1:-}" == "--aso-ensure-group" ]]; then
+  gid=""
+  if /usr/bin/dscl . -read /Groups/asodirect PrimaryGroupID >/dev/null 2>&1; then
+    gid="\$(/usr/bin/dscl . -read /Groups/asodirect PrimaryGroupID | /usr/bin/awk '{print \$2}')"
+  else
+    gid=550
+    while /usr/bin/dscl . -search /Groups PrimaryGroupID "\$gid" 2>/dev/null | /usr/bin/grep -q .; do
+      gid=\$((gid + 1))
+      [[ "\$gid" -lt 700 ]] || exit 1
+    done
+    /usr/sbin/dseditgroup -o create -i "\$gid" asodirect >/dev/null || exit 1
+    gid="\$(/usr/bin/dscl . -read /Groups/asodirect PrimaryGroupID | /usr/bin/awk '{print \$2}')"
+  fi
+  [[ "\$gid" =~ ^[0-9]+$ ]] || exit 1
+  [[ "\$gid" -ge 550 && "\$gid" -le 699 ]] || exit 1
+  printf '%s\n' "\$gid"
+  exit 0
+fi
+if [[ "\${1:-}" == "--aso-launch-gid" ]]; then
+  gid="\${2:-}"; uid="\${3:-}"; exe="\${4:-}"
+  [[ "\$gid" =~ ^[0-9]+$ && "\$uid" =~ ^[0-9]+$ ]] || exit 1
+  [[ "\$gid" -ge 550 && "\$gid" -le 699 ]] || exit 1
+  [[ "\$exe" == /*/Contents/MacOS/* && -x "\$exe" ]] || exit 1
+  /usr/bin/python3 - "\$gid" "\$uid" "\$exe" <<'PY'
+import os, pwd, sys
+gid, uid, exe = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
+pw = pwd.getpwuid(uid)
+os.initgroups(pw.pw_name, gid)
+os.setgid(gid)
+os.setuid(uid)
+if os.geteuid() != uid or os.getegid() != gid:
+    raise SystemExit(1)
+os.chdir(pw.pw_dir)
+os.environ["HOME"] = pw.pw_dir
+os.environ["USER"] = pw.pw_name
+os.environ["LOGNAME"] = pw.pw_name
+# Detach so the GUI task or helper exit cannot kill the app.
+if os.fork() > 0:
+    os._exit(0)
+os.setsid()
+# A plain exec makes macOS treat the launcher as responsible for the app.
+# System Policy then blocks apps such as Chrome from their own profile.
+# Disclaim responsibility so the app can open its profile, and keep the bypass gid.
+spawned = False
+try:
+    import ctypes
+    libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+    attr = ctypes.c_void_p()
+    libc.posix_spawnattr_init(ctypes.byref(attr))
+    libc.responsibility_spawnattrs_setdisclaim(ctypes.byref(attr), 1)
+    pid = ctypes.c_int(0)
+    argv = (ctypes.c_char_p * 2)(exe.encode(), None)
+    env_items = [f"{k}={v}".encode() for k, v in os.environ.items()]
+    env = (ctypes.c_char_p * (len(env_items) + 1))(*env_items, None)
+    rc = libc.posix_spawn(ctypes.byref(pid), exe.encode(), None, ctypes.byref(attr), argv, env)
+    libc.posix_spawnattr_destroy(ctypes.byref(attr))
+    spawned = rc == 0 and pid.value > 0
+except Exception:
+    spawned = False
+if not spawned:
+    os.execv(exe, [exe])
+os._exit(0)
+PY
+  exit 0
+fi
 [[ -f "\$SESSION" ]] || { echo "ASO VPN: missing session.env"; exit 1; }
 source "\$SESSION"
 export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:\${PATH:-}"
 if [[ -n "\${ASO_SSH_PASS:-}" ]]; then
   export ASO_SSH_PASS SSH_ASKPASS SSH_ASKPASS_REQUIRE DISPLAY
+fi
+# Never reload pf while a tunnel pid is already alive — that would drop the live anchors.
+if [[ -f "\$PID_FILE" ]]; then
+  oldpid="\$(cat "\$PID_FILE" 2>/dev/null || true)"
+  if [[ -n "\$oldpid" ]] && ps -p "\$oldpid" >/dev/null 2>&1; then
+    echo "ASO VPN: tunnel already running"
+    exit 0
+  fi
 fi
 /sbin/pfctl -f /etc/pf.conf >/dev/null 2>&1 || /usr/sbin/pfctl -f /etc/pf.conf >/dev/null 2>&1 || true
 exec "\$SSHUTTLE_BIN" -D --pidfile="\$PID_FILE" --dns --ns-hosts 8.8.8.8,1.1.1.1 --to-ns 8.8.8.8 --disable-ipv6 --method auto --ssh-cmd "\$SSH_CMD" -r "\$REMOTE" -x "\$EXCLUDE_IP" 0/0
@@ -268,11 +353,90 @@ LAUNCH
 #!/bin/bash
 set -euo pipefail
 SESSION="${session}"
+KILLER="${home}/.aso-vpn/aso-pfkill"
+if [[ "\${1:-}" == "--aso-kill-states" ]]; then
+  shift
+  [[ -x "\$KILLER" ]] || exit 0
+  exec "\$KILLER" "\$@"
+fi
+if [[ "\${1:-}" == "--aso-ensure-group" ]]; then
+  gid=""
+  if /usr/bin/dscl . -read /Groups/asodirect PrimaryGroupID >/dev/null 2>&1; then
+    gid="\$(/usr/bin/dscl . -read /Groups/asodirect PrimaryGroupID | /usr/bin/awk '{print \$2}')"
+  else
+    gid=550
+    while /usr/bin/dscl . -search /Groups PrimaryGroupID "\$gid" 2>/dev/null | /usr/bin/grep -q .; do
+      gid=\$((gid + 1))
+      [[ "\$gid" -lt 700 ]] || exit 1
+    done
+    /usr/sbin/dseditgroup -o create -i "\$gid" asodirect >/dev/null || exit 1
+    gid="\$(/usr/bin/dscl . -read /Groups/asodirect PrimaryGroupID | /usr/bin/awk '{print \$2}')"
+  fi
+  [[ "\$gid" =~ ^[0-9]+$ ]] || exit 1
+  [[ "\$gid" -ge 550 && "\$gid" -le 699 ]] || exit 1
+  printf '%s\n' "\$gid"
+  exit 0
+fi
+if [[ "\${1:-}" == "--aso-launch-gid" ]]; then
+  gid="\${2:-}"; uid="\${3:-}"; exe="\${4:-}"
+  [[ "\$gid" =~ ^[0-9]+$ && "\$uid" =~ ^[0-9]+$ ]] || exit 1
+  [[ "\$gid" -ge 550 && "\$gid" -le 699 ]] || exit 1
+  [[ "\$exe" == /*/Contents/MacOS/* && -x "\$exe" ]] || exit 1
+  /usr/bin/python3 - "\$gid" "\$uid" "\$exe" <<'PY'
+import os, pwd, sys
+gid, uid, exe = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
+pw = pwd.getpwuid(uid)
+os.initgroups(pw.pw_name, gid)
+os.setgid(gid)
+os.setuid(uid)
+if os.geteuid() != uid or os.getegid() != gid:
+    raise SystemExit(1)
+os.chdir(pw.pw_dir)
+os.environ["HOME"] = pw.pw_dir
+os.environ["USER"] = pw.pw_name
+os.environ["LOGNAME"] = pw.pw_name
+# Detach so the GUI task or helper exit cannot kill the app.
+if os.fork() > 0:
+    os._exit(0)
+os.setsid()
+# A plain exec makes macOS treat the launcher as responsible for the app.
+# System Policy then blocks apps such as Chrome from their own profile.
+# Disclaim responsibility so the app can open its profile, and keep the bypass gid.
+spawned = False
+try:
+    import ctypes
+    libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+    attr = ctypes.c_void_p()
+    libc.posix_spawnattr_init(ctypes.byref(attr))
+    libc.responsibility_spawnattrs_setdisclaim(ctypes.byref(attr), 1)
+    pid = ctypes.c_int(0)
+    argv = (ctypes.c_char_p * 2)(exe.encode(), None)
+    env_items = [f"{k}={v}".encode() for k, v in os.environ.items()]
+    env = (ctypes.c_char_p * (len(env_items) + 1))(*env_items, None)
+    rc = libc.posix_spawn(ctypes.byref(pid), exe.encode(), None, ctypes.byref(attr), argv, env)
+    libc.posix_spawnattr_destroy(ctypes.byref(attr))
+    spawned = rc == 0 and pid.value > 0
+except Exception:
+    spawned = False
+if not spawned:
+    os.execv(exe, [exe])
+os._exit(0)
+PY
+  exit 0
+fi
 [[ -f "\$SESSION" ]] || { echo "ASO VPN: missing session.env"; exit 1; }
 source "\$SESSION"
 export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:\${PATH:-}"
 if [[ -n "\${ASO_SSH_PASS:-}" ]]; then
   export ASO_SSH_PASS SSH_ASKPASS SSH_ASKPASS_REQUIRE DISPLAY
+fi
+# Never reload pf while a tunnel pid is already alive — that would drop the live anchors.
+if [[ -f "\$PID_FILE" ]]; then
+  oldpid="\$(cat "\$PID_FILE" 2>/dev/null || true)"
+  if [[ -n "\$oldpid" ]] && ps -p "\$oldpid" >/dev/null 2>&1; then
+    echo "ASO VPN: tunnel already running"
+    exit 0
+  fi
 fi
 /sbin/pfctl -f /etc/pf.conf >/dev/null 2>&1 || /usr/sbin/pfctl -f /etc/pf.conf >/dev/null 2>&1 || true
 exec "\$SSHUTTLE_BIN" -D --pidfile="\$PID_FILE" --dns --ns-hosts 8.8.8.8,1.1.1.1 --to-ns 8.8.8.8 --disable-ipv6 --method auto --ssh-cmd "\$SSH_CMD" -r "\$REMOTE" -x "\$EXCLUDE_IP" 0/0
@@ -287,7 +451,7 @@ ensure_launch_script() {
   user="$(id -un)"
   [[ "$user" != "root" ]] || return 0
   launch="$(launch_script_path_for "$user")"
-  if [[ -x "$launch" ]]; then
+  if [[ -x "$launch" ]] && grep -q -- '--aso-ensure-group' "$launch"; then
     return 0
   fi
   write_launch_script_for_user "$user" >/dev/null
@@ -524,8 +688,482 @@ build_ssh_cmd() {
   fi
   printf '%q ' "${parts[@]}"
 }
+bypass_list_file() {
+  printf '%s/Library/Application Support/ASO VPN/bypass-apps.txt\n' "$(user_home "$(real_user)")"
+}
+pfctl_stdout() {
+  net_cmd "$PFCTL_BIN" "$@" 2>/dev/null | grep -v 'ALTQ' || true
+}
+bypass_selection_present() {
+  local f
+  f="$(bypass_list_file)"
+  [[ -f "$f" ]] && grep -q '[^[:space:]]' "$f"
+}
+find_sshuttle_anchor() {
+  local anchor rules
+  while IFS= read -r anchor; do
+    [[ "$anchor" =~ ^sshuttle-[0-9]+$ ]] || continue
+    rules="$(pfctl_stdout -a "$anchor" -sr)"
+    if printf '%s\n' "$rules" | grep -q 'route-to lo0'; then
+      printf '%s\n' "$anchor"
+      return 0
+    fi
+  done < <(pfctl_stdout -s Anchors | awk '{print $NF}')
+  return 1
+}
+save_sshuttle_snapshot() {
+  local anchor="$1" tables table members nat filter tmp
+  tmp="$(mktemp "${RUNTIME_TMP}/aso-bypass-snap.XXXXXX")"
+  {
+    tables="$(pfctl_stdout -a "$anchor" -s Tables)"
+    while IFS= read -r table; do
+      [[ -n "$table" ]] || continue
+      members="$(pfctl_stdout -a "$anchor" -t "$table" -T show | awk '{printf "%s%s", sep, $1; sep=", "}')"
+      printf 'table <%s> persist { %s }\n' "$table" "$members"
+    done <<< "$tables"
+    nat="$(pfctl_stdout -a "$anchor" -sn)"
+    filter="$(pfctl_stdout -a "$anchor" -sr)"
+    [[ -n "$nat" ]] && printf '%s\n' "$nat"
+    [[ -n "$filter" ]] && printf '%s\n' "$filter"
+  } > "$tmp"
+  if ! grep -q 'route-to lo0' "$tmp" || grep -q 'group = ' "$tmp"; then
+    rm -f "$tmp"
+    return 1
+  fi
+  mv "$tmp" "$BYPASS_SNAPSHOT"
+  printf '%s\n' "$anchor" > "$BYPASS_ANCHOR_FILE"
+  return 0
+}
+load_anchor_rules() {
+  local anchor="$1" file="$2"
+  [[ -s "$file" ]] || return 1
+  if ! net_cmd "$PFCTL_BIN" -a "$anchor" -n -f "$file" >/dev/null 2>&1; then
+    return 1
+  fi
+  net_cmd "$PFCTL_BIN" -a "$anchor" -f "$file" >/dev/null 2>&1
+}
+restore_sshuttle_snapshot() {
+  local anchor=""
+  [[ -f "$BYPASS_ANCHOR_FILE" ]] && anchor="$(cat "$BYPASS_ANCHOR_FILE" 2>/dev/null || true)"
+  [[ -n "$anchor" && -s "$BYPASS_SNAPSHOT" ]] || return 0
+  if find_sshuttle_anchor >/dev/null 2>&1; then
+    load_anchor_rules "$anchor" "$BYPASS_SNAPSHOT" || true
+  fi
+  rm -f "$BYPASS_PORTS_FILE"
+}
+stop_bypass_watch() {
+  local pid=""
+  if [[ -f "$BYPASS_WATCH_PID" ]]; then
+    pid="$(cat "$BYPASS_WATCH_PID" 2>/dev/null || true)"
+  fi
+  if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+    kill "$pid" 2>/dev/null || true
+    local i
+    for i in 1 2 3 4 5; do
+      kill -0 "$pid" 2>/dev/null || break
+      sleep 0.1
+    done
+    kill -9 "$pid" 2>/dev/null || true
+  fi
+  rm -f "$BYPASS_WATCH_PID"
+}
+collect_bypass_pids() {
+  local path real line pid cmd base
+  local list
+  list="$(bypass_list_file)"
+  [[ -f "$list" ]] || return 0
+  while IFS= read -r path; do
+    path="${path%%$'\r'}"
+    [[ -n "$path" && -d "$path" ]] || continue
+    real="$(cd "$path" 2>/dev/null && pwd -P || printf '%s' "$path")"
+    base="$(basename "$path")"
+    while IFS= read -r line; do
+      line="${line#"${line%%[![:space:]]*}"}"
+      pid="${line%% *}"
+      cmd="${line#"$pid"}"
+      cmd="${cmd#"${cmd%%[![:space:]]*}"}"
+      [[ "$pid" =~ ^[0-9]+$ ]] || continue
+      case "$cmd" in
+        "$path"*|"$real"*|*"${path}/"*|*"${real}/"*) printf '%s\n' "$pid" ;;
+      esac
+    done < <(ps -axww -o pid= -o command=)
+    if [[ "$base" == "Safari.app" ]]; then
+      pgrep -x Safari 2>/dev/null || true
+      pgrep -f 'com.apple.WebKit.Networking' 2>/dev/null || true
+    fi
+  done < "$list" | awk 'NF && !seen[$1]++ {print $1}'
+}
+collect_bypass_ports() {
+  local pids pid ports=""
+  pids="$(collect_bypass_pids | tr '\n' ',' | sed 's/,$//')"
+  [[ -n "$pids" ]] || return 0
+  # lsof exits 1 when a pid has no sockets; never fail the tunnel for that.
+  ports="$(lsof -nP -a -p "$pids" -iTCP 2>/dev/null | awk '
+    NR>1 {
+      for (i=1; i<=NF; i++) {
+        if ($i ~ /:[0-9]+->/) {
+          split($i, a, ":");
+          split(a[2], b, /[^0-9]/);
+          if (b[1] != "" && b[1] != "*") print b[1];
+        }
+      }
+    }' | awk 'NF && !seen[$1]++ {print $1}' | sort -n | tr '\n' ' ' | sed 's/[[:space:]]*$//')"
+  printf '%s\n' "$ports"
+}
+pfkill_src_path() {
+  local dir
+  dir="$(cd "$(dirname "$SCRIPT_PATH")" && pwd)"
+  if [[ -f "${dir}/aso_pfkill.c" ]]; then
+    printf '%s\n' "${dir}/aso_pfkill.c"
+    return 0
+  fi
+  if [[ -f "${dir}/../aso_pfkill.c" ]]; then
+    printf '%s\n' "${dir}/../aso_pfkill.c"
+    return 0
+  fi
+  return 1
+}
+ensure_pfkill() {
+  local home killer src
+  home="$(user_home "$(real_user)")"
+  killer="${home}/.aso-vpn/aso-pfkill"
+  src="$(pfkill_src_path || true)"
+  [[ -n "$src" && -f "$src" ]] || return 1
+  mkdir -p "${home}/.aso-vpn"
+  if [[ -x "$killer" && "$killer" -nt "$src" ]]; then
+    return 0
+  fi
+  clang -O2 -o "$killer" "$src" >/dev/null 2>&1 || return 1
+  chmod 700 "$killer"
+}
+kill_bypass_states() {
+  local ports="$1" launch
+  [[ -n "$ports" ]] || return 0
+  ensure_pfkill || return 0
+  write_launch_script_for_user "$(real_user)" >/dev/null || true
+  launch="$(launch_script_path_for "$(real_user)")"
+  [[ -x "$launch" ]] || return 0
+  # Existing helper already allows this launch script; no new sudoers rule.
+  # shellcheck disable=SC2086
+  net_cmd "$launch" --aso-kill-states $ports >/dev/null 2>&1 || true
+}
+apply_bypass_ports() {
+  local anchor="$1" ports="$2" tmp portlist="" p
+  tmp="$(mktemp "${RUNTIME_TMP}/aso-bypass-rules.XXXXXX")"
+  if [[ -n "$ports" ]]; then
+    for p in $ports; do
+      [[ "$p" =~ ^[0-9]+$ ]] || continue
+      if [[ -n "$portlist" ]]; then portlist+=", "; fi
+      portlist+="$p"
+    done
+  fi
+  {
+    local inserted=0 line
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      if [[ "$inserted" -eq 0 && "$line" == pass\ * ]]; then
+        if [[ -n "$portlist" ]]; then
+          printf 'pass out quick inet proto tcp from any port { %s } to any flags S/SA keep state\n' "$portlist"
+        fi
+        inserted=1
+      fi
+      printf '%s\n' "$line"
+    done < "$BYPASS_SNAPSHOT"
+    if [[ "$inserted" -eq 0 && -n "$portlist" ]]; then
+      printf 'pass out quick inet proto tcp from any port { %s } to any flags S/SA keep state\n' "$portlist"
+    fi
+  } > "$tmp"
+  if load_anchor_rules "$anchor" "$tmp"; then
+    printf '%s\n' "$ports" > "$BYPASS_PORTS_FILE"
+    rm -f "$tmp"
+    return 0
+  fi
+  rm -f "$tmp"
+  load_anchor_rules "$anchor" "$BYPASS_SNAPSHOT" || true
+  return 1
+}
+bypass_launch_script() {
+  launch_script_path_for "$(real_user)"
+}
+ensure_bypass_group() {
+  local launch gid
+  write_launch_script_for_user "$(real_user)" >/dev/null || true
+  launch="$(bypass_launch_script)"
+  gid="$(net_cmd "$launch" --aso-ensure-group 2>/dev/null | awk 'NF{print $NF; exit}')"
+  [[ "$gid" =~ ^[0-9]+$ ]] || return 1
+  # Never treat the user's normal group as the bypass group.
+  [[ "$gid" != "$(id -g)" ]] || return 1
+  printf '%s\n' "$gid"
+}
+apply_bypass_group() {
+  local anchor="$1" gid="$2" tmp line inserted=0 current=""
+  current="$(pfctl_stdout -a "$anchor" -sr)"
+  if printf '%s\n' "$current" | grep -q "group = ${gid}"; then
+    return 0
+  fi
+  tmp="$(mktemp "${RUNTIME_TMP}/aso-bypass-rules.XXXXXX")"
+  {
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      if [[ "$inserted" -eq 0 && "$line" == pass\ * ]]; then
+        printf 'pass out quick inet proto tcp from any to any group %s flags S/SA keep state\n' "$gid"
+        printf 'pass out quick inet proto udp from any to any group %s keep state\n' "$gid"
+        inserted=1
+      fi
+      printf '%s\n' "$line"
+    done < "$BYPASS_SNAPSHOT"
+  } > "$tmp"
+  if load_anchor_rules "$anchor" "$tmp"; then
+    rm -f "$tmp"
+    return 0
+  fi
+  rm -f "$tmp"
+  load_anchor_rules "$anchor" "$BYPASS_SNAPSHOT" || true
+  return 1
+}
+app_executable() {
+  local app="$1" exe=""
+  exe="$(/usr/bin/defaults read "$app/Contents/Info" CFBundleExecutable 2>/dev/null || true)"
+  [[ -n "$exe" && -x "$app/Contents/MacOS/$exe" ]] || return 1
+  printf '%s\n' "$app/Contents/MacOS/$exe"
+}
+bypass_app_state() {
+  # Prints: running wrong_gid
+  local path="$1" gid="$2" real pid cmd app_gid running=0 wrong=0 line
+  real="$(cd "$path" 2>/dev/null && pwd -P || printf '%s' "$path")"
+  while IFS= read -r line; do
+    line="${line#"${line%%[![:space:]]*}"}"
+    pid="${line%% *}"
+    cmd="${line#"$pid"}"
+    cmd="${cmd#"${cmd%%[![:space:]]*}"}"
+    [[ "$pid" =~ ^[0-9]+$ ]] || continue
+    case "$cmd" in
+      "$path"*|"$real"*|*"${path}/"*|*"${real}/"*)
+        running=1
+        app_gid="$(ps -o gid= -p "$pid" 2>/dev/null | tr -d ' ')"
+        [[ "$app_gid" == "$gid" ]] || wrong=1
+        ;;
+    esac
+  done < <(ps -axww -o pid= -o command=)
+  printf '%s %s\n' "$running" "$wrong"
+}
+relaunch_marked() {
+  local key="$1"
+  [[ -f "$BYPASS_RELAUNCH_FILE" ]] && grep -Fqx "$key" "$BYPASS_RELAUNCH_FILE"
+}
+mark_relaunch() {
+  local key="$1"
+  grep -Fqx "$key" "$BYPASS_RELAUNCH_FILE" 2>/dev/null || printf '%s\n' "$key" >> "$BYPASS_RELAUNCH_FILE"
+}
+unmark_relaunch() {
+  local path="$1" tmp
+  [[ -f "$BYPASS_RELAUNCH_FILE" ]] || return 0
+  tmp="$(mktemp "${RUNTIME_TMP}/aso-bypass-relaunch.XXXXXX")"
+  grep -Fv "$path" "$BYPASS_RELAUNCH_FILE" > "$tmp" || true
+  mv "$tmp" "$BYPASS_RELAUNCH_FILE"
+}
+quit_app_gracefully() {
+  local name="$1" opid="" i
+  osascript -e "tell application \"${name}\" to quit" >/dev/null 2>&1 &
+  opid=$!
+  # Chrome and other apps can take several seconds to quit. Do not abort early.
+  for i in $(seq 1 40); do
+    kill -0 "$opid" 2>/dev/null || break
+    sleep 0.25
+  done
+  kill "$opid" 2>/dev/null || true
+}
+relaunch_bypass_apps() {
+  local gid="$1" path real exe uid name state running wrong i still key
+  local list
+  list="$(bypass_list_file)"
+  uid="$(id -u)"
+  [[ -f "$list" ]] || return 0
+  touch "$BYPASS_RELAUNCH_FILE"
+  while IFS= read -r path; do
+    path="${path%%$'\r'}"
+    [[ -n "$path" && -d "$path" ]] || continue
+    [[ "$path" == *"ASO VPN.app" ]] && continue
+    state="$(bypass_app_state "$path" "$gid")"
+    running="${state%% *}"
+    wrong="${state##* }"
+    key="ok:${path}"
+    if [[ "$running" -eq 0 ]]; then
+      # User closed it. Allow one fresh attempt the next time it opens.
+      unmark_relaunch "$path"
+      continue
+    fi
+    if [[ "$wrong" -eq 0 ]]; then
+      mark_relaunch "$key"
+      continue
+    fi
+    # One attempt only. A failed reopen must never quit the app in a loop.
+    relaunch_marked "fail:${path}" && continue
+    relaunch_marked "try:${path}" && continue
+    mark_relaunch "try:${path}"
+    name="$(basename "$path" .app)"
+    exe="$(app_executable "$path" || true)"
+    [[ -n "$exe" ]] || { mark_relaunch "fail:${path}"; continue; }
+    quit_app_gracefully "$name"
+    still=1
+    for i in $(seq 1 50); do
+      state="$(bypass_app_state "$path" "$gid")"
+      [[ "${state%% *}" -eq 0 ]] && { still=0; break; }
+      sleep 0.3
+    done
+    if [[ "$still" -eq 1 ]]; then
+      bypass_log "relaunch skipped, app still running: $path"
+      mark_relaunch "fail:${path}"
+      continue
+    fi
+    # Give the previous instance a moment to release its profile lock.
+    sleep 0.4
+    net_cmd "$(bypass_launch_script)" --aso-launch-gid "$gid" "$uid" "$exe" >/dev/null 2>&1 || true
+    for i in $(seq 1 20); do
+      state="$(bypass_app_state "$path" "$gid")"
+      [[ "${state%% *}" -eq 1 && "${state##* }" -eq 0 ]] && break
+      sleep 0.25
+    done
+    # Chrome can appear for a moment and then abort if its profile is blocked.
+    if [[ "${state%% *}" -eq 1 && "${state##* }" -eq 0 ]]; then
+      sleep 1
+      state="$(bypass_app_state "$path" "$gid")"
+    fi
+    if [[ "${state%% *}" -eq 1 && "${state##* }" -eq 0 ]]; then
+      mark_relaunch "$key"
+      bypass_log "relaunched on normal net: $path"
+    else
+      # Some macOS apps refuse a direct start. Open them normally so they are not left closed.
+      if [[ "${state%% *}" -eq 0 ]]; then
+        /usr/bin/open -a "$path" >/dev/null 2>&1 || true
+      fi
+      mark_relaunch "fail:${path}"
+      bypass_log "relaunch did not take bypass gid: $path"
+    fi
+  done < "$list"
+  return 0
+}
+release_bypass_lock() {
+  rm -rf "${RUNTIME_TMP}/aso-ssh-vpn-bypass.lock"
+}
+acquire_bypass_lock() {
+  local lock="${RUNTIME_TMP}/aso-ssh-vpn-bypass.lock" old=""
+  if mkdir "$lock" 2>/dev/null; then
+    printf '%s\n' "$$" > "$lock/pid"
+    return 0
+  fi
+  old="$(cat "$lock/pid" 2>/dev/null || true)"
+  if [[ -n "$old" ]] && kill -0 "$old" 2>/dev/null; then
+    return 1
+  fi
+  rm -rf "$lock"
+  mkdir "$lock" 2>/dev/null || return 1
+  printf '%s\n' "$$" > "$lock/pid"
+}
+bypass_sync() {
+  local anchor="" saved="" gid=""
+  acquire_bypass_lock || return 0
+  if ! is_tunnel_up; then
+    stop_bypass_watch
+    restore_sshuttle_snapshot || true
+    rm -f "$BYPASS_SNAPSHOT" "$BYPASS_ANCHOR_FILE" "$BYPASS_PORTS_FILE" "$BYPASS_RELAUNCH_FILE"
+    release_bypass_lock
+    return 0
+  fi
+  if ! has_nopasswd_sudo; then
+    release_bypass_lock
+    return 0
+  fi
+  if ! bypass_selection_present; then
+    restore_sshuttle_snapshot || true
+    rm -f "$BYPASS_SNAPSHOT" "$BYPASS_ANCHOR_FILE" "$BYPASS_PORTS_FILE" "$BYPASS_RELAUNCH_FILE"
+    release_bypass_lock
+    return 0
+  fi
+  anchor="$(find_sshuttle_anchor || true)"
+  if [[ -z "$anchor" ]]; then
+    release_bypass_lock
+    return 0
+  fi
+  saved=""
+  [[ -f "$BYPASS_ANCHOR_FILE" ]] && saved="$(cat "$BYPASS_ANCHOR_FILE" 2>/dev/null || true)"
+  if [[ "$saved" != "$anchor" || ! -s "$BYPASS_SNAPSHOT" ]]; then
+    # Do not snapshot rules that already contain our bypass line.
+    if pfctl_stdout -a "$anchor" -sr | grep -q 'group = '; then
+      if [[ ! -s "$BYPASS_SNAPSHOT" ]]; then
+        release_bypass_lock
+        return 0
+      fi
+    elif ! save_sshuttle_snapshot "$anchor"; then
+      release_bypass_lock
+      return 0
+    fi
+  fi
+  gid="$(ensure_bypass_group || true)"
+  if [[ -z "$gid" ]]; then
+    release_bypass_lock
+    return 0
+  fi
+  apply_bypass_group "$anchor" "$gid" || true
+  # Keep selected apps on the bypass group, but never retry a failed reopen.
+  relaunch_bypass_apps "$gid" || true
+  release_bypass_lock
+}
+start_bypass_watch() {
+  local pid="" lock="${RUNTIME_TMP}/aso-ssh-vpn-bypass-watch.lock"
+  bypass_selection_present || return 0
+  is_tunnel_up || return 0
+  if ! mkdir "$lock" 2>/dev/null; then
+    return 0
+  fi
+  if [[ -f "$BYPASS_WATCH_PID" ]]; then
+    pid="$(cat "$BYPASS_WATCH_PID" 2>/dev/null || true)"
+    if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+      rmdir "$lock" 2>/dev/null || true
+      bypass_sync || true
+      return 0
+    fi
+  fi
+  bypass_sync || true
+  nohup /bin/bash "$SCRIPT_PATH" bypass-watch </dev/null >/dev/null 2>&1 &
+  disown $! 2>/dev/null || true
+  printf '%s\n' "$!" > "$BYPASS_WATCH_PID"
+  rmdir "$lock" 2>/dev/null || true
+}
+bypass_log() {
+  printf '%s %s\n' "$(date '+%H:%M:%S')" "$*" >> /tmp/aso-ssh-vpn-bypass.log
+}
+bypass_watch_loop() {
+  printf '%s\n' "$$" > "$BYPASS_WATCH_PID"
+  bypass_log "watch start pid=$$"
+  # Parent vpn.sh / GUI task exit must not tear the watcher down.
+  trap '' HUP
+  trap 'bypass_log "watch signal pid=$$"; exit 0' TERM INT
+  trap 'bypass_log "watch exit trap pid=$$ status=$?"' EXIT
+  set +e
+  local misses=0
+  while is_tunnel_up; do
+    if bypass_selection_present; then
+      misses=0
+      bypass_sync || true
+    else
+      misses=$((misses + 1))
+      # Atomic GUI writes can briefly hide the list; wait before giving up.
+      if [[ "$misses" -ge 6 ]]; then
+        bypass_log "watch stop: selection cleared"
+        restore_sshuttle_snapshot || true
+        break
+      fi
+    fi
+    sleep 1
+  done
+  bypass_log "watch exit pid=$$ tunnel_up=$(is_tunnel_up && echo yes || echo no)"
+  restore_sshuttle_snapshot || true
+  rm -f "$BYPASS_WATCH_PID" "$BYPASS_SNAPSHOT" "$BYPASS_ANCHOR_FILE" "$BYPASS_PORTS_FILE" "$BYPASS_RELAUNCH_FILE"
+}
 kill_tunnel() {
   local pid="" orphan
+  stop_bypass_watch
+  restore_sshuttle_snapshot || true
+  rm -f "$BYPASS_SNAPSHOT" "$BYPASS_ANCHOR_FILE" "$BYPASS_PORTS_FILE"
   if [[ -f "$PID_FILE" ]]; then
     pid="$(cat "$PID_FILE" 2>/dev/null || true)"
   fi
@@ -640,6 +1278,7 @@ start_tunnel() {
     yellow "Already connected."
     [[ -f "$(net_state_file)" ]] || harden_network_for_tunnel
     echo "tunnel" > "$STATE_MARKER"
+    start_bypass_watch || true
     echo "STATE=ON"
     green "VPN ON"
     notify "VPN" "ON — ${SSH_HOST}"
@@ -705,12 +1344,15 @@ start_tunnel() {
     exit 1
   fi
   echo "tunnel" > "$STATE_MARKER"
+  start_bypass_watch || true
   echo "STATE=ON"
   green "VPN ON — all TCP + DNS via ${SSH_HOST}"
   notify "VPN" "ON — full tunnel ${SSH_HOST}"
 }
 stop_tunnel() {
   need_macos
+  stop_bypass_watch
+  restore_sshuttle_snapshot || true
   if is_tunnel_up || [[ -f "$PID_FILE" ]] || pgrep -f "sshuttle.*${SSH_HOST}" >/dev/null 2>&1; then
     yellow "Disconnecting..."
     if has_nopasswd_sudo; then
@@ -757,7 +1399,11 @@ show_status() {
   fi
   if [[ "$state" == "ON" ]]; then
     green "Tunnel: RUNNING (pid ${pid:-?})"
-    green "Mode  : system-wide (all apps)"
+    if bypass_selection_present; then
+      green "Mode  : system-wide, selected apps use normal internet"
+    else
+      green "Mode  : system-wide (all apps)"
+    fi
   else
     yellow "Tunnel: STOPPED"
   fi
@@ -782,8 +1428,17 @@ main() {
     auth-status)     auth_status ;;
     install-priv)    install_privileges ;;
     reset-priv)      reset_privileges ;;
+    bypass-sync)     bypass_sync ;;
+    bypass-watch)    bypass_watch_loop ;;
+    bypass-start)    start_bypass_watch ;;
+    bypass-stop)
+      bypass_log "bypass-stop requested"
+      stop_bypass_watch
+      restore_sshuttle_snapshot || true
+      rm -f "$BYPASS_SNAPSHOT" "$BYPASS_ANCHOR_FILE" "$BYPASS_PORTS_FILE" "$BYPASS_RELAUNCH_FILE"
+      ;;
     -h|--help|help)
-      echo "Usage: vpn.sh on|off|status|auth-status|install-priv|reset-priv"
+      echo "Usage: vpn.sh on|off|status|auth-status|install-priv|reset-priv|bypass-sync"
       ;;
     *) red "Unknown: $1"; exit 1 ;;
   esac

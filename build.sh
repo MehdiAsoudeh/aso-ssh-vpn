@@ -54,6 +54,8 @@ chmod +x "${APP_DIR}/Contents/MacOS/${APP_NAME}"
 # Ship vpn.sh BEFORE any optional steps — a failed build must never leave an app without it.
 cp "${ROOT}/vpn.sh" "${APP_DIR}/Contents/Resources/vpn.sh"
 chmod +x "${APP_DIR}/Contents/Resources/vpn.sh"
+[[ -f "${ROOT}/aso_pfkill.c" ]] || fail "aso_pfkill.c missing"
+cp "${ROOT}/aso_pfkill.c" "${APP_DIR}/Contents/Resources/aso_pfkill.c"
 bash -n "${APP_DIR}/Contents/Resources/vpn.sh" || fail "bundled vpn.sh is invalid"
 [[ -x "${APP_DIR}/Contents/Resources/vpn.sh" ]] || fail "bundled vpn.sh not executable"
 if [[ -f "${ICON_ICNS}" ]]; then
