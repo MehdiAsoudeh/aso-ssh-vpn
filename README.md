@@ -1,17 +1,16 @@
 # ASO VPN
 
-System-wide macOS VPN over SSH ([sshuttle](https://github.com/sshuttle/sshuttle)).
+وی‌پی‌ان مک روی SSH. بعد از اتصال، اینترنت کل سیستم از تونل رد می‌شود.
 
-Universal app for **Intel** and **Apple Silicon**. No credentials in the source — add configs in the app.
+روی مک اینتل و اپل سیلیکون کار می‌کند. مشخصات سرور داخل برنامه وارد می‌شود، نه داخل سورس.
 
-## Requirements
+## لازم است
 
-- macOS 12+
+- macOS 12 یا بالاتر
 - Xcode Command Line Tools
-- Homebrew (installed automatically on first setup if missing)
-- Admin password **once** (saved permanently)
+- بار اول رمز مک یک‌بار پرسیده می‌شود و بعد ذخیره می‌ماند
 
-## Build
+## ساخت برنامه
 
 ```bash
 chmod +x build.sh vpn.sh
@@ -19,29 +18,22 @@ chmod +x build.sh vpn.sh
 open "dist/ASO VPN.app"
 ```
 
-## Usage
+## استفاده
 
-1. Open **ASO VPN**
-2. **Add** a config (Name / Host / User / Password / Port) → Save
-3. Select it → **Connect** (Mac password once)
-4. All TCP + DNS goes through the tunnel
+1. برنامه را باز کنید
+2. **Add** را بزنید و نام، هاست، یوزر، پسورد و پورت را ذخیره کنید
+3. کانفیگ را انتخاب کنید و **Connect** را بزنید
+4. برای قطع، **Disconnect** را بزنید
 
-First launch has an empty config list. Configs are kept across app updates:
+اگر بعضی برنامه‌ها باید اینترنت عادی داشته باشند، **Apps** را بزنید و آن‌ها را انتخاب کنید. با کلیک روی آیکون همان برنامه می‌توانید بین اینترنت عادی و وی‌پی‌ان جابه‌جا شوید.
+
+لیست کانفیگ‌ها اینجا می‌ماند و با آپدیت برنامه پاک نمی‌شود:
 
 ```text
 ~/Library/Application Support/ASO VPN/
 ```
 
-## Layout
+## نکته
 
-| File | Role |
-|------|------|
-| `VPNApp.m` | GUI |
-| `vpn.sh` | Tunnel + privileges |
-| `build.sh` | Build `.app` |
-| `resources/` | Icon |
-
-## Notes
-
-- Removing the `.app` does not delete saved configs.
-- Unsigned builds may be blocked by Gatekeeper on other Macs — build locally on each machine, or notarize before distributing.
+- پاک کردن برنامه، کانفیگ‌های ذخیره‌شده را پاک نمی‌کند
+- برای عوض کردن کانفیگ، اول اتصال را قطع کنید

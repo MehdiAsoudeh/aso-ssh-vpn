@@ -76,9 +76,9 @@
 @interface AppDelegate : NSObject <NSApplicationDelegate, NSWindowDelegate>
 @property (strong) NSWindow *window, *configWindow, *bypassWindow;
 @property (strong) NSView *statusDot, *bypassIconsView;
-@property (strong) NSTextField *statusLabel, *detailLabel, *ipLabel, *busyLabel, *footerLabel, *versionLabel, *configStatusLabel, *profilesHeader, *emptyListLabel;
+@property (strong) NSTextField *statusLabel, *detailLabel, *ipLabel, *busyLabel, *footerLabel, *configStatusLabel, *profilesHeader, *emptyListLabel;
 @property (copy) NSString *statusWord, *publicIP;
-@property (strong) NSTextField *bypassLabel, *bypassEmptyLabel, *bypassTitleLabel, *bypassHintLabel;
+@property (strong) NSTextField *bypassEmptyLabel, *bypassTitleLabel, *bypassHintLabel;
 @property (strong) NSTextField *nameField, *hostField, *userField, *portField, *keyField, *bypassSearchField;
 @property (strong) NSSecureTextField *passField;
 @property (strong) NSButton *actionButton, *addButton, *editButton, *deleteButton, *saveButton, *themeButton, *bypassButton, *bypassDoneButton;
@@ -444,7 +444,6 @@ static NSString * const kAuthGrantedKey = @"ASOVPNAuthGranted";
     self.window.backgroundColor = [self bgColor];
     self.configWindow.backgroundColor = [self bgColor];
     self.bypassWindow.backgroundColor = [self bgColor];
-    self.bypassLabel.textColor = [self secondaryTextColor:0.7];
     self.bypassEmptyLabel.textColor = [self secondaryTextColor:0.45];
     self.bypassTitleLabel.textColor = [self primaryTextColor];
     self.bypassHintLabel.textColor = [self secondaryTextColor:0.55];
@@ -457,7 +456,6 @@ static NSString * const kAuthGrantedKey = @"ASOVPNAuthGranted";
     self.profilesHeader.textColor = [self secondaryTextColor:0.7];
     self.emptyListLabel.textColor = [self secondaryTextColor:0.45];
     self.footerLabel.textColor = [self secondaryTextColor:0.32];
-    if (self.versionLabel) self.versionLabel.textColor = [self secondaryTextColor:0.28];
     if (self.busyLabel.stringValue.length == 0)
         self.busyLabel.textColor = [self secondaryTextColor:0.45];
     self.profilesScroll.backgroundColor = [self profileListBgColor];
@@ -1170,28 +1168,6 @@ static NSString * const kAuthGrantedKey = @"ASOVPNAuthGranted";
     return best ?: @"";
 }
 
-- (BOOL)ensureAuthBeforeConnectBlocking {
-    if (![self vpnScriptReady]) {
-        dispatch_sync(dispatch_get_main_queue(), ^{
-            self.busyLabel.stringValue = @"App broken: vpn.sh missing — rebuild with ./build.sh";
-            self.busyLabel.textColor = NSColor.systemRedColor;
-        });
-        return NO;
-    }
-    __block BOOL ok = NO;
-    ok = [self parseAuthOK:[self runScriptEx:@[@"auth-status"]][@"output"] ?: @""];
-    dispatch_sync(dispatch_get_main_queue(), ^{
-        self.hasAuth = ok;
-        [self persistAuthGranted:ok];
-    });
-    if (ok) return YES;
-    __block BOOL granted = NO;
-    dispatch_sync(dispatch_get_main_queue(), ^{
-        granted = [self grantAdminOnceOnMainThread];
-    });
-    return granted;
-}
-
 - (NSString *)stripAnsi:(NSString *)s {
     if (!s.length) return @"";
     NSRegularExpression *re = [NSRegularExpression regularExpressionWithPattern:@"\\x1B\\[[0-9;]*m" options:0 error:nil];
@@ -1265,7 +1241,7 @@ static NSString * const kAuthGrantedKey = @"ASOVPNAuthGranted";
     }
     if (![self refreshAuthFromScript]) {
         NSString *detail = [self shortErrorFromOutput:[self runScriptEx:@[@"auth-status"]][@"output"] ?: @""];
-        [self showSetupError:detail.length ? detail : @"Password accepted, but permanent permission was not saved.\n\nClick Reset, then Connect again."];
+        [self showSetupError:detail.length ? detail : @"Password accepted, but permanent permission was not saved.\n\nConnect again."];
         self.busyLabel.stringValue = @"Setup incomplete — see alert";
         self.busyLabel.textColor = NSColor.systemOrangeColor;
         return NO;
