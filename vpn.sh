@@ -256,6 +256,7 @@ write_launch_script_for_user() {
     cat > "$launch" <<LAUNCH
 #!/bin/bash
 set -euo pipefail
+# ASO_LAUNCH_VER=3
 SESSION="${session}"
 if [[ "\${1:-}" == "--aso-ensure-group" ]]; then
   gid=""
@@ -345,6 +346,7 @@ LAUNCH
     sudo -u "$user" -H tee "$launch" >/dev/null <<LAUNCH
 #!/bin/bash
 set -euo pipefail
+# ASO_LAUNCH_VER=3
 SESSION="${session}"
 if [[ "\${1:-}" == "--aso-ensure-group" ]]; then
   gid=""
@@ -438,7 +440,7 @@ ensure_launch_script() {
   user="$(id -un)"
   [[ "$user" != "root" ]] || return 0
   launch="$(launch_script_path_for "$user")"
-  if [[ -x "$launch" ]] && grep -q -- '--aso-ensure-group' "$launch"; then
+  if [[ -x "$launch" ]] && grep -q -- '--aso-ensure-group' "$launch" && grep -q 'ASO_LAUNCH_VER=3' "$launch"; then
     return 0
   fi
   write_launch_script_for_user "$user" >/dev/null
@@ -490,7 +492,7 @@ allowed_bin() {
   esac
 }
 allowed_launch() {
-  [[ "$1" =~ ^/Users/[A-Za-z0-9._-]+/\.aso-vpn/launch-sshuttle\.sh$ ]]
+  [[ "$1" =~ ^/Users/[^/]+/\.aso-vpn/launch-sshuttle\.sh$ ]]
 }
 case "$cmd" in
   ping)
@@ -832,16 +834,109 @@ unmark_relaunch() {
   grep -Fv "$path" "$BYPASS_RELAUNCH_FILE" > "$tmp" || true
   mv "$tmp" "$BYPASS_RELAUNCH_FILE"
 }
+app_bundle_id() {
+  /usr/bin/defaults read "$1/Contents/Info" CFBundleIdentifier 2>/dev/null || true
+}
+app_quit_name() {
+  local path="$1" name=""
+  name="$(/usr/bin/defaults read "$path/Contents/Info" CFBundleDisplayName 2>/dev/null || true)"
+  [[ -n "$name" ]] || name="$(/usr/bin/defaults read "$path/Contents/Info" CFBundleName 2>/dev/null || true)"
+  [[ -n "$name" ]] || name="$(basename "$path" .app)"
+  printf '%s\n' "$name"
+}
 quit_app_gracefully() {
-  local name="$1" opid="" i
-  osascript -e "tell application \"${name}\" to quit" >/dev/null 2>&1 &
+  local path="$1" bid="" name="" opid="" i
+  bid="$(app_bundle_id "$path")"
+  name="$(app_quit_name "$path")"
+  if [[ -n "$bid" ]]; then
+    osascript -e "tell application id \"${bid}\" to quit" >/dev/null 2>&1 &
+  else
+    osascript -e "tell application \"${name}\" to quit" >/dev/null 2>&1 &
+  fi
   opid=$!
-  # Chrome and other apps can take several seconds to quit. Do not abort early.
+  # Apps can take several seconds to quit. Do not abort early.
   for i in $(seq 1 40); do
     kill -0 "$opid" 2>/dev/null || break
     sleep 0.25
   done
   kill "$opid" 2>/dev/null || true
+}
+bypass_app_pids() {
+  local path="$1" real line pid ppid cmd added=1
+  local -a pids=()
+  real="$(cd "$path" 2>/dev/null && pwd -P || printf '%s' "$path")"
+  while IFS= read -r line; do
+    line="${line#"${line%%[![:space:]]*}"}"
+    pid="${line%% *}"
+    cmd="${line#"$pid"}"
+    cmd="${cmd#"${cmd%%[![:space:]]*}"}"
+    [[ "$pid" =~ ^[0-9]+$ ]] || continue
+    case "$cmd" in
+      "$path"*|"$real"*|*"${path}/"*|*"${real}/"*) pids+=("$pid") ;;
+    esac
+  done < <(ps -axww -o pid= -o command=)
+  # Include helper processes that do not live under the .app path.
+  while [[ "$added" -eq 1 ]]; do
+    added=0
+    while IFS= read -r line; do
+      pid="${line%% *}"
+      ppid="${line#"$pid"}"
+      ppid="${ppid#"${ppid%%[![:space:]]*}"}"
+      [[ "$pid" =~ ^[0-9]+$ && "$ppid" =~ ^[0-9]+$ ]] || continue
+      local known=0 child=0
+      for known in "${pids[@]+"${pids[@]}"}"; do
+        [[ "$known" == "$pid" ]] && child=-1 && break
+        [[ "$known" == "$ppid" ]] && child=1
+      done
+      if [[ "$child" -eq 1 ]]; then
+        pids+=("$pid")
+        added=1
+      fi
+    done < <(ps -axww -o pid= -o ppid=)
+  done
+  for pid in "${pids[@]+"${pids[@]}"}"; do
+    printf '%s\n' "$pid"
+  done
+}
+bypass_fail_cooling() {
+  local path="$1" now line ts
+  [[ -f "$BYPASS_RELAUNCH_FILE" ]] || return 1
+  now="$(date +%s)"
+  while IFS= read -r line; do
+    [[ "$line" == fail:*:"$path" ]] || continue
+    ts="${line#fail:}"
+    ts="${ts%%:*}"
+    [[ "$ts" =~ ^[0-9]+$ ]] || continue
+    (( now - ts < 25 )) && return 0
+  done < "$BYPASS_RELAUNCH_FILE"
+  return 1
+}
+quit_bypass_app() {
+  local path="$1" gid="${2:-0}" state="" i pid
+  quit_app_gracefully "$path"
+  for i in $(seq 1 50); do
+    state="$(bypass_app_state "$path" "$gid")"
+    [[ "${state%% *}" -eq 0 ]] && return 0
+    sleep 0.3
+  done
+  # AppleScript quit can return while helper processes stay alive.
+  while IFS= read -r pid; do
+    [[ -n "$pid" ]] && kill "$pid" 2>/dev/null || true
+  done < <(bypass_app_pids "$path")
+  for i in $(seq 1 30); do
+    state="$(bypass_app_state "$path" "$gid")"
+    [[ "${state%% *}" -eq 0 ]] && return 0
+    sleep 0.2
+  done
+  while IFS= read -r pid; do
+    [[ -n "$pid" ]] && kill -9 "$pid" 2>/dev/null || true
+  done < <(bypass_app_pids "$path")
+  for i in $(seq 1 15); do
+    state="$(bypass_app_state "$path" "$gid")"
+    [[ "${state%% *}" -eq 0 ]] && return 0
+    sleep 0.2
+  done
+  return 1
 }
 bypass_path_enabled() {
   local path="$1" list
@@ -849,7 +944,7 @@ bypass_path_enabled() {
   [[ -f "$list" ]] && grep -Fqx "$path" "$list"
 }
 restore_one_bypass_app() {
-  local path="$1" gid="$2" state name i
+  local path="$1" gid="$2" state
   [[ -n "$path" && -d "$path" ]] || return 0
   bypass_path_enabled "$path" && return 0
   state="$(bypass_app_state "$path" "$gid")"
@@ -859,13 +954,8 @@ restore_one_bypass_app() {
   fi
   # Still on the bypass group: reopen normally so this app uses the VPN again.
   if [[ "${state##* }" -eq 0 ]]; then
-    name="$(basename "$path" .app)"
-    quit_app_gracefully "$name"
-    for i in $(seq 1 50); do
-      state="$(bypass_app_state "$path" "$gid")"
-      [[ "${state%% *}" -eq 0 ]] && break
-      sleep 0.3
-    done
+    quit_bypass_app "$path" "$gid" || true
+    state="$(bypass_app_state "$path" "$gid")"
     if [[ "${state%% *}" -eq 0 ]]; then
       sleep 0.4
       /usr/bin/open -a "$path" >/dev/null 2>&1 || true
@@ -883,7 +973,7 @@ restore_inactive_bypass_apps() {
   [[ "$gid" =~ ^[0-9]+$ ]] || return 0
   if [[ -f "$BYPASS_RELAUNCH_FILE" ]]; then
     while IFS= read -r line; do
-      path="${line#*:}"
+      path="${line##*:}"
       [[ "$path" == /* ]] || continue
       case " $seen " in *" $path "*) continue ;; esac
       seen="$seen $path"
@@ -892,7 +982,7 @@ restore_inactive_bypass_apps() {
   fi
 }
 relaunch_bypass_apps() {
-  local gid="$1" path real exe uid name state running wrong i still key
+  local gid="$1" path exe uid state running wrong i key
   local list
   list="$(bypass_list_file)"
   uid="$(id -u)"
@@ -907,7 +997,7 @@ relaunch_bypass_apps() {
     wrong="${state##* }"
     key="ok:${path}"
     if [[ "$running" -eq 0 ]]; then
-      # User closed it. Allow one fresh attempt the next time it opens.
+      # User closed it. Allow a fresh attempt the next time it opens.
       unmark_relaunch "$path"
       continue
     fi
@@ -915,23 +1005,18 @@ relaunch_bypass_apps() {
       mark_relaunch "$key"
       continue
     fi
-    # One attempt only. A failed reopen must never quit the app in a loop.
-    relaunch_marked "fail:${path}" && continue
-    relaunch_marked "try:${path}" && continue
+    # Retry later instead of giving up forever after one failure.
+    bypass_fail_cooling "$path" && continue
+    unmark_relaunch "$path"
     mark_relaunch "try:${path}"
-    name="$(basename "$path" .app)"
     exe="$(app_executable "$path" || true)"
-    [[ -n "$exe" ]] || { mark_relaunch "fail:${path}"; continue; }
-    quit_app_gracefully "$name"
-    still=1
-    for i in $(seq 1 50); do
-      state="$(bypass_app_state "$path" "$gid")"
-      [[ "${state%% *}" -eq 0 ]] && { still=0; break; }
-      sleep 0.3
-    done
-    if [[ "$still" -eq 1 ]]; then
+    if [[ -z "$exe" ]]; then
+      mark_relaunch "fail:$(date +%s):${path}"
+      continue
+    fi
+    if ! quit_bypass_app "$path" "$gid"; then
       bypass_log "relaunch skipped, app still running: $path"
-      mark_relaunch "fail:${path}"
+      mark_relaunch "fail:$(date +%s):${path}"
       continue
     fi
     # Give the previous instance a moment to release its profile lock.
@@ -942,12 +1027,13 @@ relaunch_bypass_apps() {
       [[ "${state%% *}" -eq 1 && "${state##* }" -eq 0 ]] && break
       sleep 0.25
     done
-    # Chrome can appear for a moment and then abort if its profile is blocked.
+    # Some apps appear for a moment and then abort if their profile is blocked.
     if [[ "${state%% *}" -eq 1 && "${state##* }" -eq 0 ]]; then
       sleep 1
       state="$(bypass_app_state "$path" "$gid")"
     fi
     if [[ "${state%% *}" -eq 1 && "${state##* }" -eq 0 ]]; then
+      unmark_relaunch "$path"
       mark_relaunch "$key"
       bypass_log "relaunched on normal net: $path"
     else
@@ -955,7 +1041,7 @@ relaunch_bypass_apps() {
       if [[ "${state%% *}" -eq 0 ]]; then
         /usr/bin/open -a "$path" >/dev/null 2>&1 || true
       fi
-      mark_relaunch "fail:${path}"
+      mark_relaunch "fail:$(date +%s):${path}"
       bypass_log "relaunch did not take bypass gid: $path"
     fi
   done < "$list"

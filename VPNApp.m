@@ -1438,7 +1438,7 @@ static NSString * const kAuthGrantedKey = @"ASOVPNAuthGranted";
                 [self.session connectSucceeded];
             }
             [self applyUIOn:on detail:detail];
-            if (on && self.bypassApps.count > 0) [self syncBypassRouting];
+            if (on && [self bypassHasEnabledApps]) [self syncBypassRouting];
             if (shouldRetry) [self scheduleAutoReconnect];
         });
     });
