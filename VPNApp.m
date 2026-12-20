@@ -92,12 +92,12 @@
 @property (copy) NSString *activeProfileId;
 @property (copy) NSString *editingProfileId;
 @property (strong) VPNSessionPolicy *session;
-@property (assign) BOOL isBusy, isOn, hasAuth, cancelRequested, autoReconnectPending, darkTheme;
+@property (assign) BOOL isBusy, isOn, hasAuth, cancelRequested, autoReconnectPending, darkTheme, bypassRoutingActive;
 @end
 
 @implementation AppDelegate
 
-static const CGFloat kMainW = 400, kMainH = 551, kCfgW = 400, kCfgH = 520, kCfgBottomH = 100, kFieldRowH = 62, kFieldH = 32;
+static const CGFloat kMainW = 400, kMainH = 587, kCfgW = 400, kCfgH = 520, kCfgBottomH = 100, kFieldRowH = 62, kFieldH = 32;
 static const CGFloat kBypassW = 400, kBypassH = 520, kBypassRowH = 44;
 static const CGFloat kProfileRowH = 53; // 20% taller than 44
 static const CGFloat kProfileGap = 16;  // space between config cards
@@ -500,6 +500,7 @@ static NSString * const kAuthGrantedKey = @"ASOVPNAuthGranted";
     [self loadThemePreference];
     [self loadProfilesStore];
     [self loadBypassApps];
+    self.bypassRoutingActive = YES;
     [self buildMainWindow]; [self buildConfigWindow]; [self buildBypassWindow];
     [self applyTheme];
     [self reloadProfilesUI];
@@ -525,7 +526,8 @@ static NSString * const kAuthGrantedKey = @"ASOVPNAuthGranted";
     // Connect sits above email/version footer (extra gap under the main button).
     CGFloat connectY = 67;
     CGFloat bypassY = connectY + 44 + 20;
-    CGFloat addRowY = bypassY + 40 + 24;
+    CGFloat bypassRowH = 76;
+    CGFloat addRowY = bypassY + bypassRowH + 24;
     CGFloat listH = 3 * kProfileRowH + 2 * kProfileGap;
     CGFloat listBottom = addRowY + 26 + 12;
     CGFloat listTop = listBottom + listH;
@@ -621,18 +623,14 @@ static NSString * const kAuthGrantedKey = @"ASOVPNAuthGranted";
     self.deleteButton.target = self; self.deleteButton.action = @selector(deleteConfigTapped);
     [c addSubview:self.deleteButton];
 
-    self.bypassLabel = [self makeLabel:@"Normal net" size:12 weight:NSFontWeightSemibold color:[self secondaryTextColor:0.7]];
-    self.bypassLabel.frame = NSMakeRect(side, bypassY + 20, 90, 18);
-    [c addSubview:self.bypassLabel];
-
-    self.bypassIconsView = [[NSView alloc] initWithFrame:NSMakeRect(side, bypassY, kMainW - side*2 - 78, 36)];
+    self.bypassIconsView = [[NSView alloc] initWithFrame:NSMakeRect(side, bypassY, kMainW - side*2 - 78, bypassRowH)];
     [c addSubview:self.bypassIconsView];
 
     self.bypassEmptyLabel = [self makeLabel:@"None selected" size:12 weight:NSFontWeightRegular color:[self secondaryTextColor:0.45]];
-    self.bypassEmptyLabel.frame = NSMakeRect(side + 96, bypassY + 8, 180, 18);
+    self.bypassEmptyLabel.frame = NSMakeRect(side, bypassY + 28, 180, 18);
     [c addSubview:self.bypassEmptyLabel];
 
-    self.bypassButton = [[NSButton alloc] initWithFrame:NSMakeRect(kMainW - side - 70, bypassY + 4, 70, 28)];
+    self.bypassButton = [[NSButton alloc] initWithFrame:NSMakeRect(kMainW - side - 70, bypassY + 24, 70, 28)];
     self.bypassButton.title = @"Apps";
     self.bypassButton.bezelStyle = NSBezelStyleRounded;
     self.bypassButton.font = [NSFont systemFontOfSize:14];
@@ -732,7 +730,9 @@ static NSString * const kAuthGrantedKey = @"ASOVPNAuthGranted";
                 if (!path.length) continue;
                 NSString *name = [d[@"name"] isKindOfClass:[NSString class]] ? d[@"name"] : path.lastPathComponent.stringByDeletingPathExtension;
                 NSString *bid = [d[@"id"] isKindOfClass:[NSString class]] ? d[@"id"] : path;
-                [self.bypassApps addObject:@{@"id": bid, @"name": name, @"path": path}];
+                BOOL enabled = YES;
+                if ([d[@"enabled"] isKindOfClass:[NSNumber class]]) enabled = [d[@"enabled"] boolValue];
+                [self.bypassApps addObject:@{@"id": bid, @"name": name, @"path": path, @"enabled": @(enabled)}];
             }
         }
     }
@@ -749,18 +749,40 @@ static NSString * const kAuthGrantedKey = @"ASOVPNAuthGranted";
 - (BOOL)writeBypassListFile {
     NSMutableString *body = [NSMutableString string];
     for (NSDictionary *app in self.bypassApps) {
+        if (![self bypassAppEnabled:app]) continue;
         NSString *path = app[@"path"];
         if (path.length) [body appendFormat:@"%@\n", path];
     }
     return [body writeToURL:[self bypassListURL] atomically:YES encoding:NSUTF8StringEncoding error:nil];
 }
 
+- (BOOL)bypassAppEnabled:(NSDictionary *)app {
+    id value = app[@"enabled"];
+    if ([value isKindOfClass:[NSNumber class]]) return [value boolValue];
+    return YES;
+}
+
+- (BOOL)bypassHasEnabledApps {
+    for (NSDictionary *app in self.bypassApps) {
+        if ([self bypassAppEnabled:app]) return YES;
+    }
+    return NO;
+}
+
 - (void)syncBypassRouting {
-    BOOL has = self.bypassApps.count > 0;
+    BOOL has = [self bypassHasEnabledApps];
     BOOL on = self.isOn;
+    if (has && on) {
+        self.bypassRoutingActive = YES;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            [self runScriptEx:@[@"bypass-start"]];
+        });
+        return;
+    }
+    if (!self.bypassRoutingActive) return;
+    self.bypassRoutingActive = NO;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        if (has && on) [self runScriptEx:@[@"bypass-start"]];
-        else [self runScriptEx:@[@"bypass-stop"]];
+        [self runScriptEx:@[@"bypass-stop"]];
     });
 }
 
@@ -769,25 +791,48 @@ static NSString * const kAuthGrantedKey = @"ASOVPNAuthGranted";
     BOOL empty = self.bypassApps.count == 0;
     self.bypassEmptyLabel.hidden = !empty;
     if (empty) return;
-    CGFloat x = 96, size = 28, gap = 6;
-    NSInteger maxIcons = 7;
+    CGFloat x = 0, size = 56, col = 62, gap = 8;
+    NSInteger maxIcons = 4;
     NSInteger shown = MIN((NSInteger)self.bypassApps.count, maxIcons);
     for (NSInteger i = 0; i < shown; i++) {
         NSDictionary *app = self.bypassApps[i];
-        NSImage *icon = [[NSWorkspace sharedWorkspace] iconForFile:app[@"path"]];
-        NSImageView *iv = [[NSImageView alloc] initWithFrame:NSMakeRect(x, 4, size, size)];
-        iv.image = icon;
-        iv.imageScaling = NSImageScaleProportionallyUpOrDown;
-        iv.toolTip = app[@"name"];
-        [self.bypassIconsView addSubview:iv];
-        x += size + gap;
+        BOOL enabled = [self bypassAppEnabled:app];
+        NSButton *icon = [[NSButton alloc] initWithFrame:NSMakeRect(x, 18, size, size)];
+        icon.image = [[NSWorkspace sharedWorkspace] iconForFile:app[@"path"]];
+        icon.imageScaling = NSImageScaleProportionallyUpOrDown;
+        icon.bordered = NO;
+        icon.imagePosition = NSImageOnly;
+        icon.alphaValue = enabled ? 1.0 : 0.38;
+        icon.tag = i;
+        icon.target = self;
+        icon.action = @selector(toggleBypassIcon:);
+        icon.toolTip = enabled ? @"Normal internet" : @"VPN";
+        [self.bypassIconsView addSubview:icon];
+
+        NSTextField *mode = [self makeLabel:enabled ? @"Normal" : @"VPN" size:12 weight:NSFontWeightMedium color:enabled ? NSColor.systemGreenColor : [self secondaryTextColor:0.55]];
+        mode.font = [NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
+        mode.alignment = NSTextAlignmentCenter;
+        mode.frame = NSMakeRect(x - 4, 0, col, 16);
+        [self.bypassIconsView addSubview:mode];
+        x += col + gap;
     }
     if ((NSInteger)self.bypassApps.count > maxIcons) {
         NSTextField *more = [self makeLabel:[NSString stringWithFormat:@"+%ld", (long)(self.bypassApps.count - maxIcons)]
                                        size:12 weight:NSFontWeightSemibold color:[self secondaryTextColor:0.7]];
-        more.frame = NSMakeRect(x, 8, 36, 18);
+        more.frame = NSMakeRect(x, 28, 36, 18);
         [self.bypassIconsView addSubview:more];
     }
+}
+
+- (void)toggleBypassIcon:(NSButton *)sender {
+    NSInteger idx = sender.tag;
+    if (idx < 0 || idx >= (NSInteger)self.bypassApps.count) return;
+    NSMutableDictionary *app = [self.bypassApps[idx] mutableCopy];
+    app[@"enabled"] = @(![self bypassAppEnabled:app]);
+    self.bypassApps[idx] = app;
+    [self saveBypassApps];
+    [self reloadBypassIcons];
+    [self syncBypassRouting];
 }
 
 - (void)toggleBypassApp:(NSButton *)sender {
@@ -802,7 +847,9 @@ static NSString * const kAuthGrantedKey = @"ASOVPNAuthGranted";
         }];
         [self.bypassApps removeObjectsAtIndexes:remove];
     } else {
-        [self.bypassApps addObject:app];
+        NSMutableDictionary *added = [app mutableCopy];
+        added[@"enabled"] = @YES;
+        [self.bypassApps addObject:added];
     }
     [self saveBypassApps];
     [self reloadBypassIcons];

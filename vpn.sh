@@ -971,6 +971,54 @@ quit_app_gracefully() {
   done
   kill "$opid" 2>/dev/null || true
 }
+bypass_path_enabled() {
+  local path="$1" list
+  list="$(bypass_list_file)"
+  [[ -f "$list" ]] && grep -Fqx "$path" "$list"
+}
+restore_one_bypass_app() {
+  local path="$1" gid="$2" state name i
+  [[ -n "$path" && -d "$path" ]] || return 0
+  bypass_path_enabled "$path" && return 0
+  state="$(bypass_app_state "$path" "$gid")"
+  if [[ "${state%% *}" -eq 0 ]]; then
+    unmark_relaunch "$path"
+    return 0
+  fi
+  # Still on the bypass group: reopen normally so this app uses the VPN again.
+  if [[ "${state##* }" -eq 0 ]]; then
+    name="$(basename "$path" .app)"
+    quit_app_gracefully "$name"
+    for i in $(seq 1 50); do
+      state="$(bypass_app_state "$path" "$gid")"
+      [[ "${state%% *}" -eq 0 ]] && break
+      sleep 0.3
+    done
+    if [[ "${state%% *}" -eq 0 ]]; then
+      sleep 0.4
+      /usr/bin/open -a "$path" >/dev/null 2>&1 || true
+      bypass_log "restored to vpn: $path"
+    else
+      bypass_log "restore skipped, app still running: $path"
+      return 0
+    fi
+  fi
+  unmark_relaunch "$path"
+}
+restore_inactive_bypass_apps() {
+  local gid="$1" path line
+  local seen=""
+  [[ "$gid" =~ ^[0-9]+$ ]] || return 0
+  if [[ -f "$BYPASS_RELAUNCH_FILE" ]]; then
+    while IFS= read -r line; do
+      path="${line#*:}"
+      [[ "$path" == /* ]] || continue
+      case " $seen " in *" $path "*) continue ;; esac
+      seen="$seen $path"
+      restore_one_bypass_app "$path" "$gid"
+    done < "$BYPASS_RELAUNCH_FILE"
+  fi
+}
 relaunch_bypass_apps() {
   local gid="$1" path real exe uid name state running wrong i still key
   local list
@@ -1072,6 +1120,8 @@ bypass_sync() {
     release_bypass_lock
     return 0
   fi
+  gid="$(ensure_bypass_group || true)"
+  restore_inactive_bypass_apps "$gid"
   if ! bypass_selection_present; then
     restore_sshuttle_snapshot || true
     rm -f "$BYPASS_SNAPSHOT" "$BYPASS_ANCHOR_FILE" "$BYPASS_PORTS_FILE" "$BYPASS_RELAUNCH_FILE"
@@ -1097,7 +1147,9 @@ bypass_sync() {
       return 0
     fi
   fi
-  gid="$(ensure_bypass_group || true)"
+  if [[ -z "$gid" ]]; then
+    gid="$(ensure_bypass_group || true)"
+  fi
   if [[ -z "$gid" ]]; then
     release_bypass_lock
     return 0
@@ -1149,6 +1201,7 @@ bypass_watch_loop() {
       # Atomic GUI writes can briefly hide the list; wait before giving up.
       if [[ "$misses" -ge 6 ]]; then
         bypass_log "watch stop: selection cleared"
+        restore_inactive_bypass_apps "$(ensure_bypass_group || true)"
         restore_sshuttle_snapshot || true
         break
       fi
@@ -1433,6 +1486,7 @@ main() {
     bypass-start)    start_bypass_watch ;;
     bypass-stop)
       bypass_log "bypass-stop requested"
+      restore_inactive_bypass_apps "$(ensure_bypass_group || true)"
       stop_bypass_watch
       restore_sshuttle_snapshot || true
       rm -f "$BYPASS_SNAPSHOT" "$BYPASS_ANCHOR_FILE" "$BYPASS_PORTS_FILE" "$BYPASS_RELAUNCH_FILE"
