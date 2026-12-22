@@ -1451,7 +1451,7 @@ static NSString * const kAuthGrantedKey = @"ASOVPNAuthGranted";
     [self syncActiveToVpnConf];
     [self setBusy:YES message:msg];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
-        NSDictionary *result = [self runScriptEx:@[command]];
+        NSDictionary *result = [self runScriptEx:@[command] trackTask:YES];
         if (self.cancelRequested) return;
         NSString *output = result[@"output"] ?: @""; NSInteger code = [result[@"code"] integerValue];
         BOOL needAuth = [output containsString:@"STATE=NEED_AUTH"] || code == 78;
@@ -1501,11 +1501,18 @@ static NSString * const kAuthGrantedKey = @"ASOVPNAuthGranted";
 }
 
 - (NSDictionary *)runScriptEx:(NSArray<NSString *> *)args {
+    return [self runScriptEx:args trackTask:NO];
+}
+
+// Only the connect/disconnect task is tracked, so Cancel never kills background status checks.
+- (NSDictionary *)runScriptEx:(NSArray<NSString *> *)args trackTask:(BOOL)track {
     NSString *path = [self scriptURL].path;
     if (![[NSFileManager defaultManager] fileExistsAtPath:path]) return @{@"output": @"error: vpn.sh not found", @"code": @127};
 
-    NSString *outFile = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"aso-vpn-out-%d.txt", getpid()]];
-    NSString *errFile = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"aso-vpn-err-%d.txt", getpid()]];
+    // Unique temp files per call: concurrent runs must never share output.
+    NSString *runId = [[NSUUID UUID] UUIDString];
+    NSString *outFile = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"aso-vpn-out-%@.txt", runId]];
+    NSString *errFile = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"aso-vpn-err-%@.txt", runId]];
     [[NSFileManager defaultManager] createFileAtPath:outFile contents:nil attributes:nil];
     [[NSFileManager defaultManager] createFileAtPath:errFile contents:nil attributes:nil];
     NSFileHandle *outHandle = [NSFileHandle fileHandleForWritingAtPath:outFile];
@@ -1523,7 +1530,7 @@ static NSString * const kAuthGrantedKey = @"ASOVPNAuthGranted";
     task.standardOutput = outHandle;
     task.standardError = errHandle;
 
-    dispatch_async(dispatch_get_main_queue(), ^{ self.activeTask = task; });
+    if (track) dispatch_async(dispatch_get_main_queue(), ^{ self.activeTask = task; });
 
     NSError *err = nil;
     if (![task launchAndReturnError:&err]) {
@@ -1532,7 +1539,7 @@ static NSString * const kAuthGrantedKey = @"ASOVPNAuthGranted";
     }
     [task waitUntilExit];
     [outHandle closeFile]; [errHandle closeFile];
-    dispatch_async(dispatch_get_main_queue(), ^{ if (self.activeTask == task) self.activeTask = nil; });
+    if (track) dispatch_async(dispatch_get_main_queue(), ^{ if (self.activeTask == task) self.activeTask = nil; });
 
     NSString *stdoutStr = [NSString stringWithContentsOfFile:outFile encoding:NSUTF8StringEncoding error:nil] ?: @"";
     NSString *stderrStr = [NSString stringWithContentsOfFile:errFile encoding:NSUTF8StringEncoding error:nil] ?: @"";

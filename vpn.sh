@@ -799,24 +799,33 @@ app_executable() {
   [[ -n "$exe" && -x "$app/Contents/MacOS/$exe" ]] || return 1
   printf '%s\n' "$app/Contents/MacOS/$exe"
 }
+bypass_process_is_app() {
+  local cmd="$1" path="$2" real="$3"
+  case "$cmd" in
+    "$path"|"$path "*|"$path/"*|"$real"|"$real "*|"$real/"*) return 0 ;;
+  esac
+  return 1
+}
 bypass_app_state() {
   # Prints: running wrong_gid
-  local path="$1" gid="$2" real pid cmd app_gid running=0 wrong=0 line
+  # Read pid, gid, and command in one snapshot. A helper that exits between
+  # two ps calls must not look like a wrong-group app and force a relaunch.
+  local path="$1" gid="$2" real pid app_gid cmd running=0 wrong=0 line
   real="$(cd "$path" 2>/dev/null && pwd -P || printf '%s' "$path")"
   while IFS= read -r line; do
     line="${line#"${line%%[![:space:]]*}"}"
     pid="${line%% *}"
-    cmd="${line#"$pid"}"
+    line="${line#"$pid"}"
+    line="${line#"${line%%[![:space:]]*}"}"
+    app_gid="${line%% *}"
+    cmd="${line#"$app_gid"}"
     cmd="${cmd#"${cmd%%[![:space:]]*}"}"
-    [[ "$pid" =~ ^[0-9]+$ ]] || continue
-    case "$cmd" in
-      "$path"*|"$real"*|*"${path}/"*|*"${real}/"*)
-        running=1
-        app_gid="$(ps -o gid= -p "$pid" 2>/dev/null | tr -d ' ')"
-        [[ "$app_gid" == "$gid" ]] || wrong=1
-        ;;
-    esac
-  done < <(ps -axww -o pid= -o command=)
+    [[ "$pid" =~ ^[0-9]+$ && "$app_gid" =~ ^[0-9]+$ ]] || continue
+    if bypass_process_is_app "$cmd" "$path" "$real"; then
+      running=1
+      [[ "$app_gid" == "$gid" ]] || wrong=1
+    fi
+  done < <(ps -axww -o pid= -o gid= -o command=)
   printf '%s %s\n' "$running" "$wrong"
 }
 relaunch_marked() {
@@ -871,9 +880,9 @@ bypass_app_pids() {
     cmd="${line#"$pid"}"
     cmd="${cmd#"${cmd%%[![:space:]]*}"}"
     [[ "$pid" =~ ^[0-9]+$ ]] || continue
-    case "$cmd" in
-      "$path"*|"$real"*|*"${path}/"*|*"${real}/"*) pids+=("$pid") ;;
-    esac
+    if bypass_process_is_app "$cmd" "$path" "$real"; then
+      pids+=("$pid")
+    fi
   done < <(ps -axww -o pid= -o command=)
   # Include helper processes that do not live under the .app path.
   while [[ "$added" -eq 1 ]]; do
